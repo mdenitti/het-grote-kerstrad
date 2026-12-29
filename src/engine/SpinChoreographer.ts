@@ -1877,13 +1877,13 @@ export class SpinChoreographer {
           fov = 52;
           responsiveness = 3.6;
         } else if (derail.stage === 'elf_inspect') {
-          // Closer, intimate low-angle shot centered right on the 3 elves inspecting & huddling beside the wheel!
+          // Flattering 3/4 hero low-angle shot showcasing expressive elf faces, huddle & speech bubbles above bottom UI
           pos.set(
-            dir * 2.95 + 0.22 * Math.sin(elapsed * 0.7),
-            2.55,
-            7.1
+            dir * 5.8 + 0.18 * Math.sin(elapsed * 0.7),
+            1.95,
+            6.5
           );
-          lookAt.set(dir * 3.85, 1.35, 1.85);
+          lookAt.set(dir * 3.15, 0.72, 2.95);
           fov = 46;
           responsiveness = 3.6;
         } else {
@@ -1911,14 +1911,14 @@ export class SpinChoreographer {
         const derail = spinUpdate?.derail ?? this.currentDerail;
         const dir = derail?.rollDir ?? this.derailDir;
         if (derail?.stage === 'elf_repair') {
-          // Intimate workshop close-up framing the 3 elves hammering & wrenching the fallen wheel
+          // 3/4 low-angle hero workshop dolly framing all 3 elves' faces, goggles, clipboard, wrench & mallet above UI
           pos.set(
-            dir * 2.85 + 0.18 * Math.sin(elapsed * 0.9),
-            2.48,
-            6.85
+            dir * 6.8 + 0.16 * Math.sin(elapsed * 0.9),
+            1.95,
+            6.0
           );
-          lookAt.set(dir * 3.9, 1.35, 1.9);
-          fov = 45;
+          lookAt.set(dir * 3.35, 0.72, 2.85);
+          fov = 46;
           responsiveness = 4.0;
         } else {
           // Dynamic tracking shot following the 3 elves carrying the wheel all the way back onto the stand!

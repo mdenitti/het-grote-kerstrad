@@ -6,24 +6,64 @@ type BubbleKind = 'none' | 'question' | 'chatter' | 'lightbulb' | 'repair' | 'ch
 
 type ElfRole = 'chef' | 'inspector' | 'helper';
 
+type FacialMood =
+  | 'neutral'
+  | 'curious'
+  | 'confused'
+  | 'talking'
+  | 'eureka'
+  | 'focused'
+  | 'effort'
+  | 'happy';
+
+interface PBRTexturePair {
+  map: THREE.CanvasTexture;
+  bumpMap: THREE.CanvasTexture;
+}
+
 interface ElfRig {
   role: ElfRole;
   root: THREE.Group;
   bodyPivot: THREE.Group;
   headPivot: THREE.Group;
   hatTipPivot: THREE.Group;
+  hatBaseRotZ: number;
+  hatTipVelZ: number;
+  hatTipAngleZ: number;
   leftLegPivot: THREE.Group;
   rightLegPivot: THREE.Group;
+  leftKneePivot: THREE.Group;
+  rightKneePivot: THREE.Group;
   leftArmPivot: THREE.Group;
   rightArmPivot: THREE.Group;
+  leftElbowPivot: THREE.Group;
+  rightElbowPivot: THREE.Group;
+  // Expressive facial rig controls
+  leftUpperLid: THREE.Group;
+  rightUpperLid: THREE.Group;
+  leftLowerLid: THREE.Group;
+  rightLowerLid: THREE.Group;
+  leftBrowPivot: THREE.Group;
+  rightBrowPivot: THREE.Group;
+  mouthGroup: THREE.Group;
+  mouthUpperLip: THREE.Mesh;
+  mouthLowerLip: THREE.Mesh;
+  mouthInterior: THREE.Mesh;
+  // Blink animation state (asynchronous per elf)
+  blinkTimer: number;
+  blinkInterval: number;
+  blinkDuration: number;
+  // Role props & floating comic speech bubble
   propRight: THREE.Group | null;
   propLeft: THREE.Group | null;
   bubbleSprite: THREE.Sprite;
   bubbleMat: THREE.SpriteMaterial;
   bubbleKind: BubbleKind;
   bubbleScale: number;
+  // Spatial interpolation state
   currentPos: THREE.Vector3;
   currentRotY: number;
+  lastWorldY: number;
 }
 
 function clamp01(v: number): number {
@@ -53,6 +93,11 @@ function lerpAngle(current: number, target: number, alpha: number): number {
   return current + diff * alpha;
 }
 
+function seededNoise(seed: number): number {
+  const s = Math.sin(seed * 127.1 + 311.7) * 43758.5453;
+  return s - Math.floor(s);
+}
+
 /**
  * Matches StageEnvironment's circular tiered stage height smoothly so elf boots
  * always rest cleanly on the deck, steps, or snow without floating or sinking.
@@ -65,12 +110,43 @@ function getStageFloorY(x: number, z: number): number {
   return -(step1 * 0.26 + step2 * 0.24 + step3 * 0.21);
 }
 
+/**
+ * Pixar / Blender-artist grade 3D Christmas Elf Rescue Squad.
+ * Three distinct tactile sculpted elves (Chef-Elf, Inspecteur-Elf, Hulp-Elf) with
+ * procedural wool/velvet/shearling/leather/skin/iris PBR textures, articulated
+ * multi-joint limbs, blinking eyes, acting eyebrows, animated talking mouths,
+ * slouching spring-bouncing elf hats, and detailed workshop tools.
+ */
 export class ElfRescueSquad {
   public readonly group: THREE.Group;
 
   private readonly disposables: Array<{ dispose: () => void }> = [];
   private readonly elves: ElfRig[] = [];
   private readonly bubbleTextures: Record<Exclude<BubbleKind, 'none'>, THREE.CanvasTexture>;
+
+  // Shared PBR textures & materials
+  private readonly shearlingPair: PBRTexturePair;
+  private readonly leatherDarkPair: PBRTexturePair;
+  private readonly leatherBootRedPair: PBRTexturePair;
+  private readonly leatherBootGreenPair: PBRTexturePair;
+  private readonly hickoryPair: PBRTexturePair;
+  private readonly tightsPair: PBRTexturePair;
+  private readonly scarfPair: PBRTexturePair;
+  private readonly skinBumpMap: THREE.CanvasTexture;
+  private readonly clipboardPaperTex: THREE.CanvasTexture;
+
+  private readonly furMat: THREE.MeshPhysicalMaterial;
+  private readonly beltLeatherMat: THREE.MeshPhysicalMaterial;
+  private readonly brushedGoldMat: THREE.MeshPhysicalMaterial;
+  private readonly forgedSteelMat: THREE.MeshPhysicalMaterial;
+  private readonly hickoryMat: THREE.MeshStandardMaterial;
+  private readonly tightsMat: THREE.MeshPhysicalMaterial;
+  private readonly scarfMat: THREE.MeshPhysicalMaterial;
+  private readonly corneaMat: THREE.MeshPhysicalMaterial;
+  private readonly scleraMat: THREE.MeshStandardMaterial;
+  private readonly catchlightMat: THREE.MeshBasicMaterial;
+  private readonly lipMat: THREE.MeshStandardMaterial;
+  private readonly mouthInteriorMat: THREE.MeshStandardMaterial;
 
   private readonly tempPos = new THREE.Vector3();
 
@@ -86,6 +162,7 @@ export class ElfRescueSquad {
     this.group.name = 'ElfRescueSquad';
     this.group.visible = false;
 
+    // 1. Procedural Canvas2D comic speech bubbles (toned editorial parchment to prevent bloom blowout)
     this.bubbleTextures = {
       question: this.createBubbleTexture('question'),
       chatter: this.createBubbleTexture('chatter'),
@@ -94,12 +171,151 @@ export class ElfRescueSquad {
       check: this.createBubbleTexture('check'),
     };
 
-    const stripedTightsTex = this.createCandyStripeTexture('#c61e36', '#f7f3eb');
-    const scarfTex = this.createCandyStripeTexture('#b8192e', '#f5f0e6');
+    // 2. Shared Procedural PBR Texture Suite
+    this.shearlingPair = this.createShearlingFurTextures();
+    this.leatherDarkPair = this.createStitchedLeatherTextures('#382015', '#24120b', '#8d653a');
+    this.leatherBootRedPair = this.createStitchedLeatherTextures('#6d1522', '#470b14', '#b68945');
+    this.leatherBootGreenPair = this.createStitchedLeatherTextures('#163c28', '#0c2618', '#b68945');
+    this.hickoryPair = this.createHickoryWoodTextures();
+    this.tightsPair = this.createKnittedTightsTextures('#b81c32', '#eee6d6', '#175c3a');
+    this.scarfPair = this.createKnittedTightsTextures('#ad192d', '#efe7d6', '#d6a548');
+    this.skinBumpMap = this.createSkinMicroBumpTexture();
+    this.clipboardPaperTex = this.createClipboardPaperTexture();
 
-    this.elves.push(this.buildElf('chef', stripedTightsTex, scarfTex));
-    this.elves.push(this.buildElf('inspector', stripedTightsTex, scarfTex));
-    this.elves.push(this.buildElf('helper', stripedTightsTex, scarfTex));
+    // 3. Shared Tactile Physical Materials
+    this.furMat = this.track(
+      new THREE.MeshPhysicalMaterial({
+        color: 0xf4eee2,
+        map: this.shearlingPair.map,
+        bumpMap: this.shearlingPair.bumpMap,
+        bumpScale: 0.022,
+        roughness: 0.94,
+        metalness: 0.0,
+        sheen: 0.65,
+        sheenRoughness: 0.72,
+        sheenColor: new THREE.Color('#fff9ee'),
+      })
+    );
+
+    this.beltLeatherMat = this.track(
+      new THREE.MeshPhysicalMaterial({
+        color: 0xffffff,
+        map: this.leatherDarkPair.map,
+        bumpMap: this.leatherDarkPair.bumpMap,
+        bumpScale: 0.016,
+        roughness: 0.54,
+        metalness: 0.05,
+        clearcoat: 0.14,
+        clearcoatRoughness: 0.55,
+      })
+    );
+
+    this.brushedGoldMat = this.track(
+      new THREE.MeshPhysicalMaterial({
+        color: 0xe6bc56,
+        metalness: 0.9,
+        roughness: 0.24,
+        clearcoat: 0.28,
+        clearcoatRoughness: 0.18,
+      })
+    );
+
+    this.forgedSteelMat = this.track(
+      new THREE.MeshPhysicalMaterial({
+        color: 0xadb6c4,
+        metalness: 0.88,
+        roughness: 0.3,
+        clearcoat: 0.18,
+        clearcoatRoughness: 0.25,
+      })
+    );
+
+    this.hickoryMat = this.track(
+      new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: this.hickoryPair.map,
+        bumpMap: this.hickoryPair.bumpMap,
+        bumpScale: 0.014,
+        roughness: 0.66,
+        metalness: 0.04,
+      })
+    );
+
+    this.tightsMat = this.track(
+      new THREE.MeshPhysicalMaterial({
+        color: 0xffffff,
+        map: this.tightsPair.map,
+        bumpMap: this.tightsPair.bumpMap,
+        bumpScale: 0.016,
+        roughness: 0.86,
+        metalness: 0.0,
+        sheen: 0.45,
+        sheenRoughness: 0.7,
+        sheenColor: new THREE.Color('#fff4e8'),
+      })
+    );
+
+    this.scarfMat = this.track(
+      new THREE.MeshPhysicalMaterial({
+        color: 0xffffff,
+        map: this.scarfPair.map,
+        bumpMap: this.scarfPair.bumpMap,
+        bumpScale: 0.018,
+        roughness: 0.88,
+        metalness: 0.0,
+        sheen: 0.55,
+        sheenRoughness: 0.65,
+        sheenColor: new THREE.Color('#ffeed8'),
+      })
+    );
+
+    this.scleraMat = this.track(
+      new THREE.MeshStandardMaterial({
+        color: 0xf1ece2,
+        roughness: 0.24,
+        metalness: 0.02,
+      })
+    );
+
+    this.corneaMat = this.track(
+      new THREE.MeshPhysicalMaterial({
+        color: 0xffffff,
+        roughness: 0.04,
+        metalness: 0.0,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.03,
+        transparent: true,
+        opacity: 0.22,
+        depthWrite: false,
+      })
+    );
+
+    this.catchlightMat = this.track(
+      new THREE.MeshBasicMaterial({
+        color: 0xfffdf8,
+      })
+    );
+
+    this.lipMat = this.track(
+      new THREE.MeshStandardMaterial({
+        color: 0xc96566,
+        roughness: 0.44,
+        metalness: 0.02,
+      })
+    );
+
+    this.mouthInteriorMat = this.track(
+      new THREE.MeshStandardMaterial({
+        color: 0x4b151e,
+        roughness: 0.75,
+        metalness: 0.0,
+      })
+    );
+
+    // 4. Sculpt the 3 Distinct Pixar Repair Elves
+    this.elves.push(this.buildElf('chef'));
+    this.elves.push(this.buildElf('inspector'));
+    this.elves.push(this.buildElf('helper'));
 
     for (const elf of this.elves) {
       this.group.add(elf.root);
@@ -111,26 +327,594 @@ export class ElfRescueSquad {
     return resource;
   }
 
-  private createCandyStripeTexture(colorA: string, colorB: string): THREE.CanvasTexture {
-    const canvas = document.createElement('canvas');
-    canvas.width = 128;
-    canvas.height = 128;
-    const ctx = canvas.getContext('2d')!;
+  // =========================================================================
+  // PROCEDURAL CANVAS2D PBR TEXTURES
+  // =========================================================================
+
+  private createVelvetWoolTextures(
+    baseHex: string,
+    shadowHex: string,
+    sheenHex: string
+  ): PBRTexturePair {
+    const size = 256;
+    const mapCanvas = document.createElement('canvas');
+    mapCanvas.width = size;
+    mapCanvas.height = size;
+    const mCtx = mapCanvas.getContext('2d')!;
+
+    const bumpCanvas = document.createElement('canvas');
+    bumpCanvas.width = size;
+    bumpCanvas.height = size;
+    const bCtx = bumpCanvas.getContext('2d')!;
+
+    mCtx.fillStyle = baseHex;
+    mCtx.fillRect(0, 0, size, size);
+    bCtx.fillStyle = '#808080';
+    bCtx.fillRect(0, 0, size, size);
+
+    // Soft organic fabric mottling so wool feels hand-dyed, never flat CG plastic
+    for (let i = 0; i < 65; i++) {
+      const x = seededNoise(i * 3.1) * size;
+      const y = seededNoise(i * 5.7) * size;
+      const r = 18 + seededNoise(i * 9.3) * 34;
+      const grad = mCtx.createRadialGradient(x, y, 2, x, y, r);
+      grad.addColorStop(0, i % 2 === 0 ? `${shadowHex}30` : `${sheenHex}22`);
+      grad.addColorStop(1, 'rgba(0,0,0,0)');
+      mCtx.fillStyle = grad;
+      mCtx.beginPath();
+      mCtx.arc(x, y, r, 0, Math.PI * 2);
+      mCtx.fill();
+    }
+
+    // Fine diagonal woven wool twill ribs (matching albedo & bump)
+    mCtx.lineWidth = 2;
+    bCtx.lineWidth = 2;
+    for (let d = -size; d < size * 2; d += 6) {
+      mCtx.strokeStyle = d % 12 === 0 ? 'rgba(0,0,0,0.12)' : 'rgba(255,248,235,0.06)';
+      mCtx.beginPath();
+      mCtx.moveTo(d, 0);
+      mCtx.lineTo(d + size, size);
+      mCtx.stroke();
+
+      bCtx.strokeStyle = d % 12 === 0 ? '#626262' : '#9c9c9c';
+      bCtx.beginPath();
+      bCtx.moveTo(d, 0);
+      bCtx.lineTo(d + size, size);
+      bCtx.stroke();
+    }
+
+    // Subtle opposing weft fibers for genuine textile depth
+    for (let y = 0; y < size; y += 5) {
+      mCtx.fillStyle = y % 10 === 0 ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.03)';
+      mCtx.fillRect(0, y, size, 1.5);
+      bCtx.fillStyle = y % 10 === 0 ? 'rgba(90,90,90,0.45)' : 'rgba(175,175,175,0.35)';
+      bCtx.fillRect(0, y, size, 1.5);
+    }
+
+    const map = this.track(new THREE.CanvasTexture(mapCanvas));
+    map.colorSpace = THREE.SRGBColorSpace;
+    map.wrapS = THREE.RepeatWrapping;
+    map.wrapT = THREE.RepeatWrapping;
+    map.repeat.set(2.5, 2.5);
+
+    const bumpMap = this.track(new THREE.CanvasTexture(bumpCanvas));
+    bumpMap.wrapS = THREE.RepeatWrapping;
+    bumpMap.wrapT = THREE.RepeatWrapping;
+    bumpMap.repeat.set(2.5, 2.5);
+
+    return { map, bumpMap };
+  }
+
+  private createShearlingFurTextures(): PBRTexturePair {
+    const size = 256;
+    const mapCanvas = document.createElement('canvas');
+    mapCanvas.width = size;
+    mapCanvas.height = size;
+    const mCtx = mapCanvas.getContext('2d')!;
+
+    const bumpCanvas = document.createElement('canvas');
+    bumpCanvas.width = size;
+    bumpCanvas.height = size;
+    const bCtx = bumpCanvas.getContext('2d')!;
+
+    mCtx.fillStyle = '#e7dfd0';
+    mCtx.fillRect(0, 0, size, size);
+    bCtx.fillStyle = '#686868';
+    bCtx.fillRect(0, 0, size, size);
+
+    // Hundreds of overlapping soft curled wool tufts
+    for (let i = 0; i < 340; i++) {
+      const x = seededNoise(i * 1.7 + 11) * size;
+      const y = seededNoise(i * 2.9 + 23) * size;
+      const r = 6 + seededNoise(i * 4.3 + 7) * 11;
+      const bright = seededNoise(i * 7.1) > 0.35;
+
+      const mg = mCtx.createRadialGradient(x - r * 0.2, y - r * 0.2, 1, x, y, r);
+      mg.addColorStop(0, bright ? '#faf5ea' : '#ebe3d3');
+      mg.addColorStop(0.7, '#ded4c2');
+      mg.addColorStop(1, 'rgba(180,168,148,0)');
+      mCtx.fillStyle = mg;
+      mCtx.beginPath();
+      mCtx.arc(x, y, r, 0, Math.PI * 2);
+      mCtx.fill();
+
+      const bg = bCtx.createRadialGradient(x, y, 1, x, y, r);
+      bg.addColorStop(0, '#ededed');
+      bg.addColorStop(0.7, '#999999');
+      bg.addColorStop(1, 'rgba(85,85,85,0)');
+      bCtx.fillStyle = bg;
+      bCtx.beginPath();
+      bCtx.arc(x, y, r, 0, Math.PI * 2);
+      bCtx.fill();
+    }
+
+    const map = this.track(new THREE.CanvasTexture(mapCanvas));
+    map.colorSpace = THREE.SRGBColorSpace;
+    map.wrapS = THREE.RepeatWrapping;
+    map.wrapT = THREE.RepeatWrapping;
+    map.repeat.set(2, 2);
+
+    const bumpMap = this.track(new THREE.CanvasTexture(bumpCanvas));
+    bumpMap.wrapS = THREE.RepeatWrapping;
+    bumpMap.wrapT = THREE.RepeatWrapping;
+    bumpMap.repeat.set(2, 2);
+
+    return { map, bumpMap };
+  }
+
+  private createStitchedLeatherTextures(
+    baseHex: string,
+    grainHex: string,
+    stitchHex: string
+  ): PBRTexturePair {
+    const size = 256;
+    const mapCanvas = document.createElement('canvas');
+    mapCanvas.width = size;
+    mapCanvas.height = size;
+    const mCtx = mapCanvas.getContext('2d')!;
+
+    const bumpCanvas = document.createElement('canvas');
+    bumpCanvas.width = size;
+    bumpCanvas.height = size;
+    const bCtx = bumpCanvas.getContext('2d')!;
+
+    mCtx.fillStyle = baseHex;
+    mCtx.fillRect(0, 0, size, size);
+    bCtx.fillStyle = '#7c7c7c';
+    bCtx.fillRect(0, 0, size, size);
+
+    // Organic pebbled leather grain + warm edge patina
+    for (let i = 0; i < 480; i++) {
+      const x = seededNoise(i * 3.3 + 5) * size;
+      const y = seededNoise(i * 5.1 + 17) * size;
+      const rx = 2.5 + seededNoise(i * 7.9) * 5;
+      const ry = 2 + seededNoise(i * 11.3) * 4;
+      mCtx.fillStyle = i % 3 === 0 ? `${grainHex}55` : 'rgba(255,220,175,0.06)';
+      mCtx.beginPath();
+      mCtx.ellipse(x, y, rx, ry, seededNoise(i) * Math.PI, 0, Math.PI * 2);
+      mCtx.fill();
+
+      bCtx.fillStyle = i % 3 === 0 ? '#555555' : '#a8a8a8';
+      bCtx.beginPath();
+      bCtx.ellipse(x, y, rx, ry, seededNoise(i) * Math.PI, 0, Math.PI * 2);
+      bCtx.fill();
+    }
+
+    // Crisp horizontal saddle-stitching rows near top & bottom borders
+    const stitchRows = [26, size - 26];
+    for (const sy of stitchRows) {
+      mCtx.strokeStyle = 'rgba(0,0,0,0.45)';
+      mCtx.lineWidth = 3;
+      mCtx.beginPath();
+      mCtx.moveTo(0, sy);
+      mCtx.lineTo(size, sy);
+      mCtx.stroke();
+
+      mCtx.strokeStyle = stitchHex;
+      mCtx.lineWidth = 2.4;
+      mCtx.setLineDash([10, 7]);
+      mCtx.beginPath();
+      mCtx.moveTo(0, sy);
+      mCtx.lineTo(size, sy);
+      mCtx.stroke();
+      mCtx.setLineDash([]);
+
+      bCtx.strokeStyle = '#d4d4d4';
+      bCtx.lineWidth = 3;
+      bCtx.setLineDash([10, 7]);
+      bCtx.beginPath();
+      bCtx.moveTo(0, sy);
+      bCtx.lineTo(size, sy);
+      bCtx.stroke();
+      bCtx.setLineDash([]);
+    }
+
+    const map = this.track(new THREE.CanvasTexture(mapCanvas));
+    map.colorSpace = THREE.SRGBColorSpace;
+    map.wrapS = THREE.RepeatWrapping;
+    map.wrapT = THREE.RepeatWrapping;
+
+    const bumpMap = this.track(new THREE.CanvasTexture(bumpCanvas));
+    bumpMap.wrapS = THREE.RepeatWrapping;
+    bumpMap.wrapT = THREE.RepeatWrapping;
+
+    return { map, bumpMap };
+  }
+
+  private createKnittedTightsTextures(
+    colorA: string,
+    colorB: string,
+    accentStripe: string
+  ): PBRTexturePair {
+    const size = 256;
+    const mapCanvas = document.createElement('canvas');
+    mapCanvas.width = size;
+    mapCanvas.height = size;
+    const mCtx = mapCanvas.getContext('2d')!;
+
+    const bumpCanvas = document.createElement('canvas');
+    bumpCanvas.width = size;
+    bumpCanvas.height = size;
+    const bCtx = bumpCanvas.getContext('2d')!;
+
+    // Festive knitted horizontal stripes with thin accent pinstripe
     const stripes = 8;
-    const stripeH = canvas.height / stripes;
+    const stripeH = size / stripes;
     for (let i = 0; i < stripes; i++) {
-      ctx.fillStyle = i % 2 === 0 ? colorA : colorB;
-      ctx.fillRect(0, i * stripeH, canvas.width, stripeH + 1);
+      const y = i * stripeH;
+      mCtx.fillStyle = i % 2 === 0 ? colorA : colorB;
+      mCtx.fillRect(0, y, size, stripeH + 1);
+      if (i % 2 === 1) {
+        mCtx.fillStyle = accentStripe;
+        mCtx.fillRect(0, y + stripeH * 0.42, size, stripeH * 0.16);
+      }
+    }
+
+    // Vertical knitted wool rib stitch columns + V-stitch knit texture
+    bCtx.fillStyle = '#7e7e7e';
+    bCtx.fillRect(0, 0, size, size);
+    const colW = 8;
+    for (let x = 0; x < size; x += colW) {
+      mCtx.fillStyle = 'rgba(0,0,0,0.12)';
+      mCtx.fillRect(x, 0, 2, size);
+      mCtx.fillStyle = 'rgba(255,250,240,0.08)';
+      mCtx.fillRect(x + 3, 0, 2, size);
+
+      bCtx.fillStyle = '#4c4c4c';
+      bCtx.fillRect(x, 0, 2, size);
+      bCtx.fillStyle = '#bcbcbc';
+      bCtx.fillRect(x + 3, 0, 3, size);
+
+      // Little knitted V-chevrons down each rib
+      bCtx.strokeStyle = '#929292';
+      bCtx.lineWidth = 1.4;
+      for (let y = 0; y < size; y += 8) {
+        bCtx.beginPath();
+        bCtx.moveTo(x + 1, y);
+        bCtx.lineTo(x + 4, y + 4);
+        bCtx.lineTo(x + 7, y);
+        bCtx.stroke();
+      }
+    }
+
+    const map = this.track(new THREE.CanvasTexture(mapCanvas));
+    map.colorSpace = THREE.SRGBColorSpace;
+    map.wrapS = THREE.RepeatWrapping;
+    map.wrapT = THREE.RepeatWrapping;
+
+    const bumpMap = this.track(new THREE.CanvasTexture(bumpCanvas));
+    bumpMap.wrapS = THREE.RepeatWrapping;
+    bumpMap.wrapT = THREE.RepeatWrapping;
+
+    return { map, bumpMap };
+  }
+
+  private createHickoryWoodTextures(): PBRTexturePair {
+    const size = 256;
+    const mapCanvas = document.createElement('canvas');
+    mapCanvas.width = size;
+    mapCanvas.height = size;
+    const mCtx = mapCanvas.getContext('2d')!;
+
+    const bumpCanvas = document.createElement('canvas');
+    bumpCanvas.width = size;
+    bumpCanvas.height = size;
+    const bCtx = bumpCanvas.getContext('2d')!;
+
+    mCtx.fillStyle = '#8d582e';
+    mCtx.fillRect(0, 0, size, size);
+    bCtx.fillStyle = '#808080';
+    bCtx.fillRect(0, 0, size, size);
+
+    for (let i = 0; i < 84; i++) {
+      const y = (i / 84) * size;
+      mCtx.strokeStyle = i % 3 === 0 ? 'rgba(65,32,12,0.34)' : 'rgba(195,142,82,0.22)';
+      mCtx.lineWidth = 1.5 + (i % 3);
+      mCtx.beginPath();
+      mCtx.moveTo(0, y);
+      for (let x = 0; x <= size; x += 32) {
+        mCtx.lineTo(x, y + Math.sin(x * 0.04 + i * 0.45) * 3.5);
+      }
+      mCtx.stroke();
+
+      bCtx.strokeStyle = i % 3 === 0 ? '#5c5c5c' : '#a4a4a4';
+      bCtx.lineWidth = 1.5;
+      bCtx.beginPath();
+      bCtx.moveTo(0, y);
+      for (let x = 0; x <= size; x += 32) {
+        bCtx.lineTo(x, y + Math.sin(x * 0.04 + i * 0.45) * 3.5);
+      }
+      bCtx.stroke();
+    }
+
+    const map = this.track(new THREE.CanvasTexture(mapCanvas));
+    map.colorSpace = THREE.SRGBColorSpace;
+    map.wrapS = THREE.RepeatWrapping;
+    map.wrapT = THREE.RepeatWrapping;
+
+    const bumpMap = this.track(new THREE.CanvasTexture(bumpCanvas));
+    bumpMap.wrapS = THREE.RepeatWrapping;
+    bumpMap.wrapT = THREE.RepeatWrapping;
+
+    return { map, bumpMap };
+  }
+
+  private createSkinMicroBumpTexture(): THREE.CanvasTexture {
+    const size = 128;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d')!;
+    ctx.fillStyle = '#808080';
+    ctx.fillRect(0, 0, size, size);
+    for (let i = 0; i < 420; i++) {
+      const x = seededNoise(i * 2.3) * size;
+      const y = seededNoise(i * 4.7) * size;
+      ctx.fillStyle = i % 2 === 0 ? '#8c8c8c' : '#747474';
+      ctx.fillRect(x, y, 2, 2);
     }
     const tex = this.track(new THREE.CanvasTexture(canvas));
-    tex.colorSpace = THREE.SRGBColorSpace;
     tex.wrapS = THREE.RepeatWrapping;
     tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(3, 3);
     return tex;
   }
 
   /**
-   * Draws crisp illustrated comic thought/speech bubbles on a 256x256 Canvas2D texture.
+   * Hand-painted warm Pixar skin albedo texture mapped directly onto our sculpted
+   * LatheGeometry head (u = 0.5 faces +Z front center; v = 0 chin -> 1 crown).
+   */
+  private createPaintedSkinTexture(
+    baseHex: string,
+    warmSubsurfaceHex: string,
+    freckleSeed: number
+  ): THREE.CanvasTexture {
+    const size = 512;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d')!;
+
+    // Vertical warm peach complexion gradient (slightly warmer under jaw & around crown)
+    const vGrad = ctx.createLinearGradient(0, size, 0, 0);
+    vGrad.addColorStop(0.0, warmSubsurfaceHex);
+    vGrad.addColorStop(0.24, baseHex);
+    vGrad.addColorStop(0.72, baseHex);
+    vGrad.addColorStop(1.0, warmSubsurfaceHex);
+    ctx.fillStyle = vGrad;
+    ctx.fillRect(0, 0, size, size);
+
+    const cx = size * 0.5; // Front center of face (+Z)
+
+    // Soft orbital eye-socket warmth so eyes sit deeply & expressively
+    for (const side of [-1, 1] as const) {
+      const ex = cx + side * 44;
+      const ey = size * 0.44;
+      const sock = ctx.createRadialGradient(ex, ey, 6, ex, ey, 40);
+      sock.addColorStop(0, 'rgba(176, 108, 86, 0.24)');
+      sock.addColorStop(1, 'rgba(176, 108, 86, 0)');
+      ctx.fillStyle = sock;
+      ctx.beginPath();
+      ctx.arc(ex, ey, 40, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Lush feathered Pixar rosy cheeks (soft watercolor subsurface flush!)
+    for (const side of [-1, 1] as const) {
+      const rx = cx + side * 64;
+      const ry = size * 0.56;
+      const blush = ctx.createRadialGradient(rx, ry, 4, rx, ry, 54);
+      blush.addColorStop(0, 'rgba(232, 102, 98, 0.46)');
+      blush.addColorStop(0.55, 'rgba(236, 122, 112, 0.22)');
+      blush.addColorStop(1, 'rgba(236, 122, 112, 0)');
+      ctx.fillStyle = blush;
+      ctx.beginPath();
+      ctx.ellipse(rx, ry, 56, 40, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Subtle warm rose flush across nose bridge & chin apple
+    const noseGlow = ctx.createRadialGradient(cx, size * 0.53, 2, cx, size * 0.53, 30);
+    noseGlow.addColorStop(0, 'rgba(226, 114, 102, 0.26)');
+    noseGlow.addColorStop(1, 'rgba(226, 114, 102, 0)');
+    ctx.fillStyle = noseGlow;
+    ctx.beginPath();
+    ctx.arc(cx, size * 0.53, 30, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Adorable warm cinnamon freckles dusted across nose & upper cheeks
+    ctx.fillStyle = 'rgba(148, 82, 54, 0.36)';
+    for (let i = 0; i < 16; i++) {
+      const side = i % 2 === 0 ? -1 : 1;
+      const fx = cx + side * (22 + seededNoise(freckleSeed + i * 3.1) * 52);
+      const fy = size * (0.51 + seededNoise(freckleSeed + i * 5.3) * 0.08);
+      const fr = 1.6 + seededNoise(freckleSeed + i * 7.7) * 1.9;
+      ctx.beginPath();
+      ctx.arc(fx, fy, fr, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const tex = this.track(new THREE.CanvasTexture(canvas));
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+
+  /**
+   * Hand-painted detailed radial iris texture with limbal ring, fibrous spokes,
+   * lower subsurface crescent light bounce, and crisp dark pupil.
+   */
+  private createIrisTexture(
+    irisMainHex: string,
+    limbalDarkHex: string,
+    innerGlowHex: string
+  ): THREE.CanvasTexture {
+    const size = 256;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d')!;
+    const cx = size * 0.5;
+    const cy = size * 0.5;
+    const r = size * 0.46;
+
+    // Warm sclera backdrop around outer perimeter
+    ctx.fillStyle = '#f2ede3';
+    ctx.fillRect(0, 0, size, size);
+
+    // Iris radial base gradient
+    const baseGrad = ctx.createRadialGradient(cx, cy, r * 0.28, cx, cy, r);
+    baseGrad.addColorStop(0, innerGlowHex);
+    baseGrad.addColorStop(0.55, irisMainHex);
+    baseGrad.addColorStop(0.88, limbalDarkHex);
+    baseGrad.addColorStop(1, '#10141c');
+    ctx.fillStyle = baseGrad;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 72 radiating delicate iris stroma fibers
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, r * 0.94, 0, Math.PI * 2);
+    ctx.clip();
+    for (let i = 0; i < 72; i++) {
+      const a = (i / 72) * Math.PI * 2;
+      ctx.strokeStyle = i % 2 === 0 ? 'rgba(255,248,225,0.22)' : 'rgba(10,16,24,0.22)';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(a) * r * 0.34, cy + Math.sin(a) * r * 0.34);
+      ctx.lineTo(cx + Math.cos(a) * r * 0.92, cy + Math.sin(a) * r * 0.92);
+      ctx.stroke();
+    }
+
+    // Lower luminous caustic crescent (classic Pixar animated eye bounce!)
+    const bounceGrad = ctx.createRadialGradient(cx, cy + r * 0.38, 4, cx, cy + r * 0.32, r * 0.65);
+    bounceGrad.addColorStop(0, `${innerGlowHex}cc`);
+    bounceGrad.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = bounceGrad;
+    ctx.beginPath();
+    ctx.arc(cx, cy + r * 0.25, r * 0.65, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Soft upper eyelid ambient shadow casting over top of iris
+    const topShade = ctx.createLinearGradient(0, cy - r, 0, cy + r * 0.1);
+    topShade.addColorStop(0, 'rgba(12, 16, 26, 0.56)');
+    topShade.addColorStop(1, 'rgba(12, 16, 26, 0)');
+    ctx.fillStyle = topShade;
+    ctx.fillRect(0, 0, size, size);
+    ctx.restore();
+
+    // Crisp jet-black pupil
+    ctx.fillStyle = '#0c0d12';
+    ctx.beginPath();
+    ctx.arc(cx, cy, r * 0.44, 0, Math.PI * 2);
+    ctx.fill();
+
+    const tex = this.track(new THREE.CanvasTexture(canvas));
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+
+  private createClipboardPaperTexture(): THREE.CanvasTexture {
+    const w = 256;
+    const h = 320;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d')!;
+
+    ctx.fillStyle = '#ece2cc';
+    ctx.fillRect(0, 0, w, h);
+
+    // Subtle paper border
+    ctx.strokeStyle = '#c4b393';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(10, 10, w - 20, h - 20);
+
+    // Header bar
+    ctx.fillStyle = '#8f1b2b';
+    ctx.fillRect(22, 26, w - 44, 30);
+    ctx.fillStyle = '#f5e7c4';
+    ctx.font = '800 18px "Plus Jakarta Sans", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('KERSTRAD CHECK', w * 0.5, 41);
+
+    // 4 neat checked items + 1 red alert item
+    for (let row = 0; row < 5; row++) {
+      const y = 84 + row * 36;
+      ctx.strokeStyle = '#6d5b44';
+      ctx.lineWidth = 2.5;
+      ctx.strokeRect(26, y - 10, 20, 20);
+
+      if (row < 3) {
+        // Crisp green checkmark
+        ctx.strokeStyle = '#187c49';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(29, y);
+        ctx.lineTo(35, y + 7);
+        ctx.lineTo(44, y - 7);
+        ctx.stroke();
+      } else if (row === 3) {
+        // Crimson exclamation mark for the broken axle!
+        ctx.fillStyle = '#b91c2f';
+        ctx.font = '900 22px sans-serif';
+        ctx.fillText('!', 36, y + 1);
+      }
+
+      // Handwritten text line strokes
+      ctx.strokeStyle = row === 3 ? '#9a1e2e' : '#4a3d2e';
+      ctx.lineWidth = 4;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(58, y);
+      ctx.lineTo(row === 3 ? 215 : 170 + (row % 2) * 38, y);
+      ctx.stroke();
+    }
+
+    // Miniature wheel repair sketch at bottom of sheet
+    ctx.strokeStyle = '#5c4630';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(w * 0.5, 274, 24, 0, Math.PI * 2);
+    ctx.stroke();
+    for (let s = 0; s < 4; s++) {
+      const a = (s * Math.PI) / 4;
+      ctx.beginPath();
+      ctx.moveTo(w * 0.5 - Math.cos(a) * 24, 274 - Math.sin(a) * 24);
+      ctx.lineTo(w * 0.5 + Math.cos(a) * 24, 274 + Math.sin(a) * 24);
+      ctx.stroke();
+    }
+
+    const tex = this.track(new THREE.CanvasTexture(canvas));
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+
+  /**
+   * Draws crisp non-blown-out comic speech bubbles using warm editorial parchment
+   * (`#dfd2b5`) and dark mahogany ink (`#2a1810`) so bloom NEVER turns them white.
    */
   private createBubbleTexture(kind: Exclude<BubbleKind, 'none'>): THREE.CanvasTexture {
     const size = 256;
@@ -141,10 +925,9 @@ export class ElfRescueSquad {
 
     ctx.clearRect(0, 0, size, size);
 
-    // Warm cream comic speech bubble card with gold-espresso outline and little bottom tail
-    const bx = 30;
+    const bx = 28;
     const by = 22;
-    const bw = 196;
+    const bw = 200;
     const bh = 166;
     const rad = 36;
 
@@ -155,7 +938,6 @@ export class ElfRescueSquad {
     ctx.quadraticCurveTo(bx + bw, by, bx + bw, by + rad);
     ctx.lineTo(bx + bw, by + bh - rad);
     ctx.quadraticCurveTo(bx + bw, by + bh, bx + bw - rad, by + bh);
-    // Tail pointing down-center
     ctx.lineTo(size * 0.5 + 20, by + bh);
     ctx.lineTo(size * 0.5, by + bh + 38);
     ctx.lineTo(size * 0.5 - 20, by + bh);
@@ -165,16 +947,29 @@ export class ElfRescueSquad {
     ctx.quadraticCurveTo(bx, by, bx + rad, by);
     ctx.closePath();
 
-    // Soft drop shadow
-    ctx.shadowColor = 'rgba(8, 12, 24, 0.45)';
-    ctx.shadowBlur = 14;
+    // Toned warm parchment fill (kept well below bloom luminance threshold)
+    const bgGrad = ctx.createRadialGradient(size * 0.5, by + bh * 0.4, 14, size * 0.5, by + bh * 0.5, 130);
+    if (kind === 'lightbulb') {
+      bgGrad.addColorStop(0, '#e8d7a6');
+      bgGrad.addColorStop(1, '#d3bc7e');
+    } else {
+      bgGrad.addColorStop(0, '#dfd2b5');
+      bgGrad.addColorStop(1, '#cab996');
+    }
+    ctx.shadowColor = 'rgba(10, 8, 16, 0.5)';
+    ctx.shadowBlur = 12;
     ctx.shadowOffsetY = 6;
-    ctx.fillStyle = kind === 'lightbulb' ? '#fff7d4' : '#fffaf0';
+    ctx.fillStyle = bgGrad;
     ctx.fill();
     ctx.shadowColor = 'transparent';
 
-    ctx.lineWidth = 9;
-    ctx.strokeStyle = kind === 'lightbulb' ? '#e5a319' : kind === 'check' ? '#1c8c54' : '#c99732';
+    // Crisp dark mahogany outer ink outline + subtle inner antique-gold trim
+    ctx.lineWidth = 10;
+    ctx.strokeStyle = '#2a1810';
+    ctx.stroke();
+
+    ctx.lineWidth = 3.5;
+    ctx.strokeStyle = kind === 'check' ? '#1e7a4a' : '#b8852b';
     ctx.stroke();
     ctx.restore();
 
@@ -185,71 +980,69 @@ export class ElfRescueSquad {
       ctx.font = '900 112px "Plus Jakarta Sans", system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillStyle = '#b91d32';
+      ctx.lineWidth = 7;
+      ctx.strokeStyle = '#2a1810';
+      ctx.strokeText('?', cx, cy + 6);
+      ctx.fillStyle = '#a81c2e';
       ctx.fillText('?', cx, cy + 6);
     } else if (kind === 'chatter') {
-      // Three animated discussion dots + tiny comic talk lines
-      const dotColors = ['#186d46', '#c68a1e', '#b91d32'];
+      const dotColors = ['#166640', '#b57b16', '#a81c2e'];
       for (let i = 0; i < 3; i++) {
         ctx.fillStyle = dotColors[i];
         ctx.beginPath();
-        ctx.arc(cx - 46 + i * 46, cy + 4, 15, 0, Math.PI * 2);
+        ctx.arc(cx - 46 + i * 46, cy + 8, 15, 0, Math.PI * 2);
         ctx.fill();
+        ctx.lineWidth = 3.5;
+        ctx.strokeStyle = '#2a1810';
+        ctx.stroke();
       }
-      ctx.strokeStyle = '#9c7838';
+      ctx.strokeStyle = '#5c411f';
       ctx.lineWidth = 6;
       ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.moveTo(cx - 52, cy - 34);
-      ctx.lineTo(cx + 52, cy - 34);
+      ctx.moveTo(cx - 52, cy - 32);
+      ctx.lineTo(cx + 52, cy - 32);
       ctx.stroke();
     } else if (kind === 'lightbulb') {
-      // Golden radiating sun rays + glowing bulb + bright exclamation spark
-      ctx.strokeStyle = '#f2a81d';
-      ctx.lineWidth = 8;
+      ctx.strokeStyle = '#b9780f';
+      ctx.lineWidth = 7;
       ctx.lineCap = 'round';
       for (let i = 0; i < 8; i++) {
         const a = (i / 8) * Math.PI * 2;
         ctx.beginPath();
-        ctx.moveTo(cx + Math.cos(a) * 44, cy - 8 + Math.sin(a) * 44);
-        ctx.lineTo(cx + Math.cos(a) * 62, cy - 8 + Math.sin(a) * 62);
+        ctx.moveTo(cx + Math.cos(a) * 43, cy - 8 + Math.sin(a) * 43);
+        ctx.lineTo(cx + Math.cos(a) * 60, cy - 8 + Math.sin(a) * 60);
         ctx.stroke();
       }
-      // Bulb glass
-      const bulbGrad = ctx.createRadialGradient(cx - 6, cy - 16, 4, cx, cy - 8, 36);
-      bulbGrad.addColorStop(0, '#fffce0');
-      bulbGrad.addColorStop(0.55, '#ffd43b');
-      bulbGrad.addColorStop(1, '#f09410');
+      const bulbGrad = ctx.createRadialGradient(cx - 6, cy - 16, 4, cx, cy - 8, 34);
+      bulbGrad.addColorStop(0, '#f7e5a0');
+      bulbGrad.addColorStop(0.55, '#e8b52c');
+      bulbGrad.addColorStop(1, '#c2780c');
       ctx.fillStyle = bulbGrad;
       ctx.beginPath();
       ctx.arc(cx, cy - 10, 32, 0, Math.PI * 2);
       ctx.fill();
-      ctx.strokeStyle = '#b56e0a';
+      ctx.strokeStyle = '#3a220c';
       ctx.lineWidth = 5;
       ctx.stroke();
-      // Screw base
-      ctx.fillStyle = '#5a667c';
-      ctx.fillRect(cx - 15, cy + 20, 30, 18);
-      ctx.fillStyle = '#384152';
-      ctx.fillRect(cx - 11, cy + 38, 22, 9);
-      // Tiny exclamation mark inside bulb
-      ctx.fillStyle = '#8c3c00';
-      ctx.font = '900 40px "Plus Jakarta Sans", system-ui, sans-serif';
+      ctx.fillStyle = '#4f5a6e';
+      ctx.fillRect(cx - 14, cy + 20, 28, 17);
+      ctx.fillStyle = '#2d3544';
+      ctx.fillRect(cx - 10, cy + 37, 20, 9);
+      ctx.fillStyle = '#5a2404';
+      ctx.font = '900 38px "Plus Jakarta Sans", system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText('!', cx, cy - 8);
     } else if (kind === 'repair') {
-      // Drawn golden wrench + cheerful sparkle stars
       ctx.save();
       ctx.translate(cx, cy);
       ctx.rotate(-0.68);
-      ctx.fillStyle = '#d49a24';
-      ctx.strokeStyle = '#734a08';
+      ctx.fillStyle = '#c48f24';
+      ctx.strokeStyle = '#2a1810';
       ctx.lineWidth = 5;
-      // Handle
       ctx.fillRect(-52, -11, 90, 22);
       ctx.strokeRect(-52, -11, 90, 22);
-      // Wrench head C-jaw
       ctx.beginPath();
       ctx.arc(42, 0, 27, 0.52, Math.PI * 2 - 0.52);
       ctx.lineTo(30, 0);
@@ -257,9 +1050,10 @@ export class ElfRescueSquad {
       ctx.fill();
       ctx.stroke();
       ctx.restore();
-      // Sparkle accents
       const drawStar = (sx: number, sy: number, r: number): void => {
-        ctx.fillStyle = '#f5b82e';
+        ctx.fillStyle = '#c98f1c';
+        ctx.strokeStyle = '#2a1810';
+        ctx.lineWidth = 2.5;
         ctx.beginPath();
         for (let i = 0; i < 8; i++) {
           const radPt = i % 2 === 0 ? r : r * 0.36;
@@ -271,12 +1065,12 @@ export class ElfRescueSquad {
         }
         ctx.closePath();
         ctx.fill();
+        ctx.stroke();
       };
       drawStar(cx - 50, cy - 36, 17);
       drawStar(cx + 52, cy + 36, 14);
     } else {
-      // 'check': Crisp emerald checkmark + festive golden star
-      ctx.strokeStyle = '#15824b';
+      ctx.strokeStyle = '#146e40';
       ctx.lineWidth = 18;
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
@@ -286,8 +1080,9 @@ export class ElfRescueSquad {
       ctx.lineTo(cx + 50, cy - 30);
       ctx.stroke();
 
-      // Golden accent star top-left
-      ctx.fillStyle = '#f0b62e';
+      ctx.fillStyle = '#d49a24';
+      ctx.strokeStyle = '#2a1810';
+      ctx.lineWidth = 3;
       ctx.beginPath();
       for (let i = 0; i < 10; i++) {
         const r = i % 2 === 0 ? 20 : 8;
@@ -299,6 +1094,7 @@ export class ElfRescueSquad {
       }
       ctx.closePath();
       ctx.fill();
+      ctx.stroke();
     }
 
     const tex = this.track(new THREE.CanvasTexture(canvas));
@@ -306,436 +1102,1217 @@ export class ElfRescueSquad {
     return tex;
   }
 
+  // =========================================================================
+  // SCULPTED PIXAR-GRADE GEOMETRY HELPERS
+  // =========================================================================
+
   /**
-   * Sculpted stylized 3D Christmas Elf (~1.12m body + tall pointed elf hat to ~1.54m).
+   * Builds a fluffy ring of overlapping shearling wool puffs around a torus core
+   * so hat cuffs, collars, hems, and sleeve cuffs have rich organic silhouettes.
    */
-  private buildElf(
-    role: ElfRole,
-    tightsTex: THREE.CanvasTexture,
-    scarfTex: THREE.CanvasTexture
-  ): ElfRig {
+  private buildFluffyFurRing(
+    radius: number,
+    tubeRadius: number,
+    puffCount: number,
+    seedOffset: number
+  ): THREE.Group {
+    const g = new THREE.Group();
+    const coreGeo = this.track(new THREE.TorusGeometry(radius, tubeRadius * 0.72, 10, 24));
+    coreGeo.rotateX(Math.PI / 2);
+    const core = new THREE.Mesh(coreGeo, this.furMat);
+    core.castShadow = true;
+    g.add(core);
+
+    const puffGeo = this.track(new THREE.IcosahedronGeometry(tubeRadius * 0.92, 1));
+    for (let i = 0; i < puffCount; i++) {
+      const a = (i / puffCount) * Math.PI * 2;
+      const jitterR = radius + (seededNoise(seedOffset + i * 3.7) - 0.5) * tubeRadius * 0.35;
+      const jitterY = (seededNoise(seedOffset + i * 5.9) - 0.5) * tubeRadius * 0.32;
+      const scale = 0.85 + seededNoise(seedOffset + i * 9.1) * 0.32;
+
+      const puff = new THREE.Mesh(puffGeo, this.furMat);
+      puff.position.set(Math.cos(a) * jitterR, jitterY, Math.sin(a) * jitterR);
+      puff.scale.set(scale * 1.12, scale * 0.88, scale * 1.05);
+      puff.rotation.set(i * 0.7, a, i * 0.4);
+      puff.castShadow = true;
+      g.add(puff);
+    }
+    return g;
+  }
+
+  /**
+   * Builds a fluffy clustered wool pom-pom from overlapping shearling tufts.
+   */
+  private buildFluffyPomPom(radius: number): THREE.Group {
+    const g = new THREE.Group();
+    const coreGeo = this.track(new THREE.IcosahedronGeometry(radius * 0.78, 1));
+    const core = new THREE.Mesh(coreGeo, this.furMat);
+    core.castShadow = true;
+    g.add(core);
+
+    const tuftGeo = this.track(new THREE.IcosahedronGeometry(radius * 0.52, 1));
+    const dirs: Array<[number, number, number]> = [
+      [1, 0.2, 0],
+      [-1, 0.2, 0],
+      [0, 0.2, 1],
+      [0, 0.2, -1],
+      [0.65, 0.75, 0.65],
+      [-0.65, 0.75, 0.65],
+      [0.65, 0.75, -0.65],
+      [-0.65, 0.75, -0.65],
+      [0, -0.7, 0.25],
+    ];
+    for (let i = 0; i < dirs.length; i++) {
+      const [dx, dy, dz] = dirs[i];
+      const tuft = new THREE.Mesh(tuftGeo, this.furMat);
+      const dist = radius * 0.48;
+      tuft.position.set(dx * dist, dy * dist, dz * dist);
+      tuft.rotation.set(i * 0.9, i * 1.3, 0);
+      g.add(tuft);
+    }
+    return g;
+  }
+
+  /**
+   * Builds an anatomically sculpted Pixar-style head geometry via custom LatheGeometry
+   * plus organic front-face sculpting (soft cheek apples, subtle chin taper, orbital brow).
+   * Uses phiStart = PI so u = 0.5 maps cleanly to +Z (front center of the face).
+   */
+  private createSculptedPixarHeadGeometry(): THREE.BufferGeometry {
+    const profile: THREE.Vector2[] = [
+      new THREE.Vector2(0.001, -0.175), // Neck-chin junction
+      new THREE.Vector2(0.078, -0.168), // Tapered soft chin
+      new THREE.Vector2(0.132, -0.132), // Jawline
+      new THREE.Vector2(0.176, -0.072), // Lower cheek fullness
+      new THREE.Vector2(0.194, -0.015), // Apple of cheeks
+      new THREE.Vector2(0.192, 0.045), // Eye level
+      new THREE.Vector2(0.188, 0.098), // Subtle brow ridge
+      new THREE.Vector2(0.174, 0.145), // Forehead curve
+      new THREE.Vector2(0.134, 0.184), // Upper cranium
+      new THREE.Vector2(0.068, 0.204),
+      new THREE.Vector2(0.001, 0.21), // Crown apex
+    ];
+
+    const geo = new THREE.LatheGeometry(profile, 32, Math.PI, Math.PI * 2);
+    const pos = geo.attributes.position;
+
+    for (let i = 0; i < pos.count; i++) {
+      let x = pos.getX(i);
+      const y = pos.getY(i);
+      let z = pos.getZ(i);
+
+      // Gentle cranial oval lengthening front-to-back & subtle Pixar cheek sculpting
+      z *= 0.98;
+      x *= 1.03;
+
+      if (z > 0) {
+        const frontFactor = z / Math.max(0.001, Math.hypot(x, z));
+
+        // Soft cheek apples protruding charmingly below the eyes
+        const cheekBand = Math.exp(-Math.pow((y + 0.032) / 0.055, 2));
+        const cheekSide = Math.exp(-Math.pow((Math.abs(x) - 0.105) / 0.065, 2));
+        z += frontFactor * cheekBand * cheekSide * 0.022;
+        x += Math.sign(x) * cheekBand * cheekSide * 0.012;
+
+        // Subtle recessed eye sockets so our multi-layer eyes nest naturally!
+        const eyeBand = Math.exp(-Math.pow((y - 0.028) / 0.038, 2));
+        const eyeSide = Math.exp(-Math.pow((Math.abs(x) - 0.068) / 0.038, 2));
+        z -= frontFactor * eyeBand * eyeSide * 0.02;
+
+        // Gentle warm brow prominence above eyes
+        const browBand = Math.exp(-Math.pow((y - 0.086) / 0.028, 2));
+        z += frontFactor * browBand * 0.01;
+
+        // Soft tapered Pixar chin forward projection
+        const chinBand = Math.exp(-Math.pow((y + 0.135) / 0.042, 2));
+        const chinCenter = Math.exp(-Math.pow(x / 0.065, 2));
+        z += frontFactor * chinBand * chinCenter * 0.016;
+      }
+
+      pos.setXYZ(i, x, y, z);
+    }
+
+    geo.computeVertexNormals();
+    return geo;
+  }
+
+  /**
+   * Builds a custom sculpted pointy elf ear with outer helix rim, recessed inner
+   * concha bowl, and gracefully tapered elf tip.
+   */
+  private buildPointyElfEar(
+    side: -1 | 1,
+    skinMat: THREE.Material,
+    earTipMat: THREE.Material
+  ): THREE.Group {
+    const g = new THREE.Group();
+
+    const earShape = new THREE.Shape();
+    earShape.moveTo(0, -0.042);
+    earShape.bezierCurveTo(0.035, -0.048, 0.095, -0.018, 0.155, 0.042);
+    earShape.quadraticCurveTo(0.172, 0.058, 0.152, 0.062);
+    earShape.bezierCurveTo(0.095, 0.068, 0.035, 0.058, 0, 0.038);
+    earShape.closePath();
+
+    const earGeo = this.track(
+      new THREE.ExtrudeGeometry(earShape, {
+        depth: 0.016,
+        bevelEnabled: true,
+        bevelThickness: 0.008,
+        bevelSize: 0.007,
+        bevelSegments: 3,
+      })
+    );
+    earGeo.translate(0, 0, -0.008);
+    const outerEar = new THREE.Mesh(earGeo, skinMat);
+    outerEar.castShadow = true;
+    g.add(outerEar);
+
+    // Subtle recessed inner ear bowl tinted warmly with subsurface rose flush
+    const innerShape = new THREE.Shape();
+    innerShape.moveTo(0.014, -0.022);
+    innerShape.bezierCurveTo(0.046, -0.024, 0.088, -0.004, 0.122, 0.032);
+    innerShape.bezierCurveTo(0.082, 0.042, 0.04, 0.034, 0.014, 0.02);
+    innerShape.closePath();
+
+    const innerGeo = this.track(new THREE.ShapeGeometry(innerShape, 12));
+    const innerBowl = new THREE.Mesh(innerGeo, earTipMat);
+    innerBowl.position.set(0, 0, 0.014);
+    g.add(innerBowl);
+
+    g.scale.x = side;
+    return g;
+  }
+
+  /**
+   * Builds a sculpted organic slouching elf hat tube along a curved spine with
+   * natural fabric fold rings (ZERO rigid cones!).
+   */
+  private createSlouchHatGeometry(
+    points: THREE.Vector3[],
+    radii: number[],
+    radialSegments = 20
+  ): THREE.BufferGeometry {
+    const curve = new THREE.CatmullRomCurve3(points);
+    const tubularSegments = 24;
+
+    // Parallel-transport (Bishop) rotation-minimizing frames: 100% twist-free across
+    // curve inflection points (unlike computeFrenetFrames which flips 180 deg and pinches!).
+    const tangents: THREE.Vector3[] = [];
+    const normals: THREE.Vector3[] = [];
+    const binormals: THREE.Vector3[] = [];
+
+    for (let i = 0; i <= tubularSegments; i++) {
+      tangents.push(curve.getTangentAt(i / tubularSegments).normalize());
+    }
+
+    const t0 = tangents[0];
+    const ref = Math.abs(t0.x) < 0.85 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 0, 1);
+    const n0 = ref.clone().addScaledVector(t0, -ref.dot(t0)).normalize();
+    const b0 = new THREE.Vector3().crossVectors(t0, n0).normalize();
+    normals.push(n0);
+    binormals.push(b0);
+
+    const stepQuat = new THREE.Quaternion();
+    for (let i = 1; i <= tubularSegments; i++) {
+      const prevT = tangents[i - 1];
+      const currT = tangents[i];
+      stepQuat.setFromUnitVectors(prevT, currT);
+      const currN = normals[i - 1].clone().applyQuaternion(stepQuat);
+      currN.addScaledVector(currT, -currN.dot(currT)).normalize();
+      const currB = new THREE.Vector3().crossVectors(currT, currN).normalize();
+      normals.push(currN);
+      binormals.push(currB);
+    }
+
+    const positions: number[] = [];
+    const uvs: number[] = [];
+    const indices: number[] = [];
+
+    for (let i = 0; i <= tubularSegments; i++) {
+      const t = i / tubularSegments;
+      const center = curve.getPointAt(t);
+      const N = normals[i];
+      const B = binormals[i];
+
+      // Interpolate radius smoothly + add organic fabric slouch fold ripples
+      const fIdx = t * (radii.length - 1);
+      const i0 = Math.floor(fIdx);
+      const i1 = Math.min(radii.length - 1, i0 + 1);
+      const frac = fIdx - i0;
+      const baseR = THREE.MathUtils.lerp(radii[i0], radii[i1], frac);
+      const foldRipple = 1 + Math.sin(t * Math.PI * 5.0) * 0.045 * Math.sin(t * Math.PI);
+      const r = Math.max(0.004, baseR * foldRipple);
+
+      for (let j = 0; j <= radialSegments; j++) {
+        const u = j / radialSegments;
+        const angle = u * Math.PI * 2;
+        const cosA = Math.cos(angle);
+        const sinA = Math.sin(angle);
+
+        const vx = center.x + r * (cosA * N.x + sinA * B.x);
+        const vy = center.y + r * (cosA * N.y + sinA * B.y);
+        const vz = center.z + r * (cosA * N.z + sinA * B.z);
+        positions.push(vx, vy, vz);
+        uvs.push(u * 2, t * 2);
+      }
+    }
+
+    const stride = radialSegments + 1;
+    for (let i = 0; i < tubularSegments; i++) {
+      for (let j = 0; j < radialSegments; j++) {
+        const a = i * stride + j;
+        const b = (i + 1) * stride + j;
+        const c = (i + 1) * stride + (j + 1);
+        const d = i * stride + (j + 1);
+        indices.push(a, d, b);
+        indices.push(b, d, c);
+      }
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geo.setIndex(indices);
+    geo.computeVertexNormals();
+    return geo;
+  }
+
+  /**
+   * Builds a sculpted festive scalloped zig-zag elf capelet collar with gleaming
+   * brass jingle bells hanging at every point.
+   */
+  private buildScallopedCollar(
+    collarMat: THREE.Material,
+    pointsCount = 8
+  ): THREE.Group {
+    const g = new THREE.Group();
+    const outerR = 0.275;
+    const innerValleyR = 0.195;
+    const neckR = 0.135;
+
+    const positions: number[] = [];
+    const uvs: number[] = [];
+    const total = pointsCount * 2;
+    const bellGeo = this.track(new THREE.SphereGeometry(0.022, 10, 8));
+
+    for (let i = 0; i < total; i++) {
+      const a0 = (i / total) * Math.PI * 2;
+      const a1 = ((i + 1) / total) * Math.PI * 2;
+      const r0 = i % 2 === 0 ? outerR : innerValleyR;
+      const r1 = (i + 1) % 2 === 0 ? outerR : innerValleyR;
+      const y0 = i % 2 === 0 ? -0.075 : -0.022;
+      const y1 = (i + 1) % 2 === 0 ? -0.075 : -0.022;
+
+      const nx0 = Math.cos(a0) * neckR;
+      const nz0 = Math.sin(a0) * neckR;
+      const nx1 = Math.cos(a1) * neckR;
+      const nz1 = Math.sin(a1) * neckR;
+
+      const ox0 = Math.cos(a0) * r0;
+      const oz0 = Math.sin(a0) * r0;
+      const ox1 = Math.cos(a1) * r1;
+      const oz1 = Math.sin(a1) * r1;
+
+      positions.push(
+        nx0, 0.028, nz0,
+        ox0, y0, oz0,
+        ox1, y1, oz1,
+
+        nx0, 0.028, nz0,
+        ox1, y1, oz1,
+        nx1, 0.028, nz1
+      );
+      uvs.push(0, 1, 0, 0, 1, 0, 0, 1, 1, 0, 1, 1);
+
+      // Gleaming brass jingle bell dangling at every outer scalloped tip
+      if (i % 2 === 0) {
+        const bell = new THREE.Mesh(bellGeo, this.brushedGoldMat);
+        bell.position.set(ox0 * 1.02, y0 - 0.02, oz0 * 1.02);
+        g.add(bell);
+      }
+    }
+
+    const collarGeo = this.track(new THREE.BufferGeometry());
+    collarGeo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    collarGeo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    collarGeo.computeVertexNormals();
+
+    // Double-sided velvet capelet material clone
+    const doubleMat = this.track((collarMat as THREE.MeshPhysicalMaterial).clone());
+    doubleMat.side = THREE.DoubleSide;
+    const mesh = new THREE.Mesh(collarGeo, doubleMat);
+    mesh.castShadow = true;
+    g.add(mesh);
+
+    return g;
+  }
+
+  /**
+   * Builds stylized sculpted hair tufts peeking naturally from beneath the elf hat.
+   */
+  private buildStylizedHair(role: ElfRole, hairMat: THREE.Material): THREE.Group {
+    const g = new THREE.Group();
+
+    const addLock = (pts: Array<[number, number, number]>, rStart: number, rEnd: number): void => {
+      const vecs = pts.map(([x, y, z]) => new THREE.Vector3(x, y, z));
+      const lockGeo = this.track(
+        this.createSlouchHatGeometry(vecs, [rStart, (rStart + rEnd) * 0.62, rEnd], 8)
+      );
+      const mesh = new THREE.Mesh(lockGeo, hairMat);
+      mesh.castShadow = true;
+      g.add(mesh);
+    };
+
+    if (role === 'chef') {
+      // Tousled warm copper-auburn side curls & wispy bangs
+      addLock([[-0.07, 0.135, 0.165], [-0.03, 0.11, 0.195], [0.025, 0.088, 0.188]], 0.028, 0.008);
+      addLock([[0.04, 0.14, 0.168], [0.088, 0.118, 0.185], [0.125, 0.09, 0.162]], 0.026, 0.008);
+      addLock([[-0.11, 0.132, 0.138], [-0.145, 0.098, 0.145], [-0.165, 0.055, 0.11]], 0.03, 0.01);
+      // Sideburn curls framing ears
+      for (const s of [-1, 1] as const) {
+        addLock([[s * 0.168, 0.11, 0.055], [s * 0.196, 0.068, 0.045], [s * 0.182, 0.02, 0.068]], 0.032, 0.011);
+        addLock([[s * 0.15, 0.1, -0.08], [s * 0.165, 0.035, -0.11], [s * 0.135, -0.035, -0.12]], 0.034, 0.012);
+      }
+      // Back nape curls
+      addLock([[0, 0.09, -0.165], [0.01, 0.02, -0.192], [-0.01, -0.05, -0.175]], 0.044, 0.016);
+    } else if (role === 'inspector') {
+      // Neat golden-blonde swept fringe & tidy side locks
+      addLock([[-0.105, 0.142, 0.145], [-0.02, 0.125, 0.194], [0.085, 0.102, 0.178]], 0.034, 0.01);
+      addLock([[-0.125, 0.135, 0.12], [-0.065, 0.108, 0.182], [0.01, 0.092, 0.188]], 0.026, 0.008);
+      for (const s of [-1, 1] as const) {
+        addLock([[s * 0.165, 0.115, 0.05], [s * 0.192, 0.055, 0.035], [s * 0.175, -0.005, 0.055]], 0.028, 0.01);
+        addLock([[s * 0.14, 0.1, -0.09], [s * 0.155, 0.025, -0.125], [s * 0.12, -0.045, -0.13]], 0.032, 0.012);
+      }
+      addLock([[0, 0.095, -0.165], [0, 0.02, -0.192], [0, -0.055, -0.172]], 0.046, 0.016);
+    } else {
+      // Playful spiky chestnut-brown fringe & cheeky tufts!
+      addLock([[-0.08, 0.14, 0.16], [-0.055, 0.115, 0.205], [-0.025, 0.088, 0.208]], 0.026, 0.007);
+      addLock([[0.0, 0.145, 0.168], [0.018, 0.118, 0.212], [0.045, 0.094, 0.206]], 0.028, 0.007);
+      addLock([[0.072, 0.138, 0.152], [0.108, 0.116, 0.186], [0.142, 0.095, 0.166]], 0.025, 0.007);
+      for (const s of [-1, 1] as const) {
+        addLock([[s * 0.165, 0.115, 0.06], [s * 0.202, 0.085, 0.055], [s * 0.212, 0.045, 0.065]], 0.026, 0.008);
+        addLock([[s * 0.145, 0.1, -0.08], [s * 0.17, 0.04, -0.11], [s * 0.155, -0.02, -0.12]], 0.032, 0.01);
+      }
+      addLock([[0, 0.09, -0.165], [0, 0.02, -0.195], [0.02, -0.045, -0.175]], 0.042, 0.014);
+    }
+
+    return g;
+  }
+
+  // =========================================================================
+  // SCULPT FULL PIXAR REPAIR ELF CHARACTER
+  // =========================================================================
+
+  private buildElf(role: ElfRole): ElfRig {
     const root = new THREE.Group();
+    root.name = `Elf_${role}`;
     const bodyPivot = new THREE.Group();
     root.add(bodyPivot);
 
-    // Role-specific festive luxury palette
-    const tunicColor =
-      role === 'chef' ? 0x167846 : role === 'inspector' ? 0x0f543e : 0xb31b30;
-    const sleeveColor = role === 'helper' ? 0x157343 : tunicColor;
-    const hatColor = role === 'inspector' ? 0xb51d32 : 0x177c48;
-    const bootColor = role === 'helper' ? 0x14452c : 0x7d1424;
+    // Distinct tailored Christmas wool/velvet palettes per role
+    const tunicPair =
+      role === 'chef'
+        ? this.createVelvetWoolTextures('#186e42', '#0a3a21', '#4aa876')
+        : role === 'inspector'
+          ? this.createVelvetWoolTextures('#104d3c', '#072b21', '#3b8c76')
+          : this.createVelvetWoolTextures('#17683e', '#0b3820', '#449e6f');
+
+    const crimsonVelvetPair = this.createVelvetWoolTextures('#a6192c', '#5e0a16', '#df5a6b');
+    const hatPair =
+      role === 'inspector'
+        ? crimsonVelvetPair
+        : role === 'chef'
+          ? this.createVelvetWoolTextures('#176d41', '#09381f', '#48a674')
+          : crimsonVelvetPair;
 
     const tunicMat = this.track(
-      new THREE.MeshStandardMaterial({
-        color: tunicColor,
-        roughness: 0.68,
-        metalness: 0.06,
-      })
-    );
-    const sleeveMat = this.track(
-      new THREE.MeshStandardMaterial({
-        color: sleeveColor,
-        roughness: 0.68,
-        metalness: 0.06,
-      })
-    );
-    const hatMat = this.track(
-      new THREE.MeshStandardMaterial({
-        color: hatColor,
-        roughness: 0.65,
-        metalness: 0.06,
-      })
-    );
-    const furMat = this.track(
-      new THREE.MeshStandardMaterial({
-        color: 0xf7f5ef,
-        roughness: 0.92,
+      new THREE.MeshPhysicalMaterial({
+        color: 0xffffff,
+        map: tunicPair.map,
+        bumpMap: tunicPair.bumpMap,
+        bumpScale: 0.014,
+        roughness: 0.84,
         metalness: 0.02,
+        sheen: 0.78,
+        sheenRoughness: 0.55,
+        sheenColor: new THREE.Color('#d8f2e0'),
       })
     );
-    const beltMat = this.track(
-      new THREE.MeshStandardMaterial({
-        color: 0x261610,
-        roughness: 0.52,
-        metalness: 0.14,
+
+    const crimsonVelvetMat = this.track(
+      new THREE.MeshPhysicalMaterial({
+        color: 0xffffff,
+        map: crimsonVelvetPair.map,
+        bumpMap: crimsonVelvetPair.bumpMap,
+        bumpScale: 0.014,
+        roughness: 0.82,
+        metalness: 0.02,
+        sheen: 0.82,
+        sheenRoughness: 0.5,
+        sheenColor: new THREE.Color('#ffadb8'),
       })
     );
-    const goldMat = this.track(
-      new THREE.MeshStandardMaterial({
-        color: 0xf0c254,
-        metalness: 0.88,
-        roughness: 0.22,
+
+    const hatMat = this.track(
+      new THREE.MeshPhysicalMaterial({
+        color: 0xffffff,
+        map: hatPair.map,
+        bumpMap: hatPair.bumpMap,
+        bumpScale: 0.015,
+        roughness: 0.84,
+        metalness: 0.02,
+        sheen: 0.76,
+        sheenRoughness: 0.56,
+        sheenColor: new THREE.Color(role === 'chef' ? '#d8f2e0' : '#ffbdc6'),
       })
     );
+
+    const bootPair = role === 'helper' ? this.leatherBootGreenPair : this.leatherBootRedPair;
     const bootMat = this.track(
-      new THREE.MeshStandardMaterial({
-        color: bootColor,
-        roughness: 0.45,
-        metalness: 0.14,
+      new THREE.MeshPhysicalMaterial({
+        color: 0xffffff,
+        map: bootPair.map,
+        bumpMap: bootPair.bumpMap,
+        bumpScale: 0.016,
+        roughness: 0.5,
+        metalness: 0.06,
+        clearcoat: 0.16,
+        clearcoatRoughness: 0.48,
       })
     );
-    const tightsMat = this.track(
+
+    const soleMat = this.track(
       new THREE.MeshStandardMaterial({
-        map: tightsTex,
+        color: 0x20130c,
+        roughness: 0.78,
+        metalness: 0.05,
+      })
+    );
+
+    // Warm hand-painted skin material (subtle blush + freckles + subsurface peach sheen)
+    const skinTex = this.createPaintedSkinTexture(
+      role === 'chef' ? '#f3c6a8' : role === 'inspector' ? '#f6ceb4' : '#f1c0a2',
+      '#dfa084',
+      role === 'chef' ? 11 : role === 'inspector' ? 37 : 71
+    );
+    const headSkinMat = this.track(
+      new THREE.MeshPhysicalMaterial({
+        color: 0xffffff,
+        map: skinTex,
+        bumpMap: this.skinBumpMap,
+        bumpScale: 0.004,
+        roughness: 0.58,
+        metalness: 0.01,
+        sheen: 0.28,
+        sheenRoughness: 0.65,
+        sheenColor: new THREE.Color('#ffcab4'),
+      })
+    );
+
+    const plainSkinMat = this.track(
+      new THREE.MeshPhysicalMaterial({
+        color: role === 'chef' ? 0xf3c6a8 : role === 'inspector' ? 0xf6ceb4 : 0xf1c0a2,
+        roughness: 0.58,
+        metalness: 0.01,
+        sheen: 0.26,
+        sheenRoughness: 0.65,
+        sheenColor: new THREE.Color('#ffcab4'),
+      })
+    );
+
+    const noseTipMat = this.track(
+      new THREE.MeshPhysicalMaterial({
+        color: 0xeda696,
+        roughness: 0.52,
+        metalness: 0.01,
+        sheen: 0.35,
+        sheenRoughness: 0.55,
+        sheenColor: new THREE.Color('#ffb8ac'),
+      })
+    );
+
+    const hairColor =
+      role === 'chef' ? 0x9b441f : role === 'inspector' ? 0xd4a448 : 0x542e1b;
+    const hairMat = this.track(
+      new THREE.MeshPhysicalMaterial({
+        color: hairColor,
+        roughness: 0.5,
+        metalness: 0.04,
+        sheen: 0.42,
+        sheenRoughness: 0.45,
+        sheenColor: new THREE.Color(role === 'inspector' ? '#fff0c4' : '#e0a578'),
+      })
+    );
+
+    const gloveMat = this.track(
+      new THREE.MeshPhysicalMaterial({
+        color: role === 'helper' ? 0xc99636 : 0x9e182a,
+        map: crimsonVelvetPair.map,
+        bumpMap: crimsonVelvetPair.bumpMap,
+        bumpScale: 0.012,
         roughness: 0.78,
         metalness: 0.02,
-      })
-    );
-    const skinMat = this.track(
-      new THREE.MeshStandardMaterial({
-        color: 0xffd5b5,
-        roughness: 0.58,
-        metalness: 0.02,
-      })
-    );
-    const blushMat = this.track(
-      new THREE.MeshStandardMaterial({
-        color: 0xf28282,
-        roughness: 0.65,
-        metalness: 0.0,
-      })
-    );
-    const eyeMat = this.track(
-      new THREE.MeshPhysicalMaterial({
-        color: 0x161214,
-        roughness: 0.08,
-        metalness: 0.1,
-        clearcoat: 1.0,
-      })
-    );
-    const whiteGlossMat = this.track(
-      new THREE.MeshBasicMaterial({
-        color: 0xffffff,
-      })
-    );
-    const mittenMat = this.track(
-      new THREE.MeshStandardMaterial({
-        color: role === 'helper' ? 0xf0c254 : 0xc01d32,
-        roughness: 0.64,
-        metalness: 0.08,
+        sheen: 0.6,
+        sheenRoughness: 0.55,
       })
     );
 
-    // 1. Articulated Left & Right Legs + Curled Pointed Elf Boots with Golden Bells
-    const legGeo = this.track(new THREE.CylinderGeometry(0.056, 0.05, 0.30, 12));
-    const bootAnkleGeo = this.track(new THREE.CylinderGeometry(0.068, 0.064, 0.13, 12));
-    const bootFootGeo = this.track(new THREE.SphereGeometry(0.072, 12, 10));
-    const bootToeGeo = this.track(new THREE.ConeGeometry(0.055, 0.16, 10));
-    const bellGeo = this.track(new THREE.SphereGeometry(0.026, 8, 8));
+    // =====================================================================
+    // 1. ARTICULATED MULTI-JOINT LEGS & SCULPTED CURLED-TOE LEATHER BOOTS
+    //    (Boot soles rest cleanly at local y = 0.000!)
+    // =====================================================================
+    const thighGeo = this.track(new THREE.CylinderGeometry(0.06, 0.052, 0.17, 14));
+    const shinGeo = this.track(new THREE.CylinderGeometry(0.052, 0.046, 0.15, 14));
+    const bootShaftGeo = this.track(new THREE.CylinderGeometry(0.066, 0.06, 0.115, 14));
+    const bootVampGeo = this.track(new THREE.SphereGeometry(0.068, 14, 12));
+    const heelGeo = this.track(new THREE.CylinderGeometry(0.052, 0.056, 0.036, 12));
+    const soleGeo = this.track(new THREE.BoxGeometry(0.115, 0.022, 0.185));
+    const laceGeo = this.track(new THREE.BoxGeometry(0.046, 0.008, 0.01));
+    const toeBellGeo = this.track(new THREE.SphereGeometry(0.024, 10, 8));
 
-    const buildLeg = (side: -1 | 1): THREE.Group => {
-      const pivot = new THREE.Group();
-      pivot.position.set(side * 0.105, 0.44, 0);
+    // Sculpted gracefully upturned curled elf toe curve!
+    const curledToeGeo = this.track(
+      this.createSlouchHatGeometry(
+        [
+          new THREE.Vector3(0, -0.235, 0.075),
+          new THREE.Vector3(0, -0.242, 0.145),
+          new THREE.Vector3(0, -0.215, 0.198),
+          new THREE.Vector3(0, -0.168, 0.218),
+        ],
+        [0.054, 0.044, 0.028, 0.01],
+        12
+      )
+    );
 
-      const leg = new THREE.Mesh(legGeo, tightsMat);
-      leg.position.y = -0.15;
-      leg.castShadow = true;
-      pivot.add(leg);
+    const buildLeg = (side: -1 | 1): { hip: THREE.Group; knee: THREE.Group } => {
+      const hip = new THREE.Group();
+      hip.position.set(side * 0.108, 0.44, 0);
 
-      const ankle = new THREE.Mesh(bootAnkleGeo, bootMat);
-      ankle.position.y = -0.33;
-      ankle.castShadow = true;
-      pivot.add(ankle);
+      const thigh = new THREE.Mesh(thighGeo, this.tightsMat);
+      thigh.position.y = -0.085;
+      thigh.castShadow = true;
+      hip.add(thigh);
 
-      const foot = new THREE.Mesh(bootFootGeo, bootMat);
-      foot.scale.set(0.92, 0.72, 1.35);
-      foot.position.set(0, -0.39, 0.035);
-      foot.castShadow = true;
-      pivot.add(foot);
+      const knee = new THREE.Group();
+      knee.position.set(0, -0.16, 0);
+      hip.add(knee);
 
-      // Curled pointy elf toe + golden jingle bell
-      const toe = new THREE.Mesh(bootToeGeo, bootMat);
-      toe.rotation.x = Math.PI * 0.34;
-      toe.position.set(0, -0.37, 0.15);
-      pivot.add(toe);
+      const shin = new THREE.Mesh(shinGeo, this.tightsMat);
+      shin.position.y = -0.075;
+      shin.castShadow = true;
+      knee.add(shin);
 
-      const bell = new THREE.Mesh(bellGeo, goldMat);
-      bell.position.set(0, -0.33, 0.22);
-      pivot.add(bell);
+      // Folded shearling-lined leather boot cuff
+      const bootFurCuff = this.buildFluffyFurRing(0.068, 0.022, 10, side * 13 + 7);
+      bootFurCuff.position.y = -0.132;
+      knee.add(bootFurCuff);
 
-      return pivot;
+      const shaft = new THREE.Mesh(bootShaftGeo, bootMat);
+      shaft.position.y = -0.192;
+      shaft.castShadow = true;
+      knee.add(shaft);
+
+      // Tiny criss-cross gold boot laces on front of boot ankle
+      for (let l = 0; l < 2; l++) {
+        const lace = new THREE.Mesh(laceGeo, this.brushedGoldMat);
+        lace.position.set(0, -0.172 - l * 0.026, 0.063);
+        knee.add(lace);
+      }
+
+      const vamp = new THREE.Mesh(bootVampGeo, bootMat);
+      vamp.scale.set(0.92, 0.72, 1.38);
+      vamp.position.set(0, -0.236, 0.038);
+      vamp.castShadow = true;
+      knee.add(vamp);
+
+      // Stacked dark boot heel & sole touching local y = -0.28 -> world y = 0.44 - 0.16 - 0.28 = 0.000!
+      const heel = new THREE.Mesh(heelGeo, soleMat);
+      heel.position.set(0, -0.262, -0.012);
+      knee.add(heel);
+
+      const sole = new THREE.Mesh(soleGeo, soleMat);
+      sole.position.set(0, -0.269, 0.032);
+      knee.add(sole);
+
+      // Sculpted upturned curled elf toe + gleaming brass jingle bell
+      const toe = new THREE.Mesh(curledToeGeo, bootMat);
+      toe.castShadow = true;
+      knee.add(toe);
+
+      const toeBell = new THREE.Mesh(toeBellGeo, this.brushedGoldMat);
+      toeBell.position.set(0, -0.155, 0.222);
+      knee.add(toeBell);
+
+      return { hip, knee };
     };
 
-    const leftLegPivot = buildLeg(-1);
-    const rightLegPivot = buildLeg(1);
-    bodyPivot.add(leftLegPivot, rightLegPivot);
+    const leftLeg = buildLeg(-1);
+    const rightLeg = buildLeg(1);
+    bodyPivot.add(leftLeg.hip, rightLeg.hip);
 
-    // 2. Flared Festive Velvet Tunic, White Fur Trims & Gold-Buckled Belt
-    const skirtGeo = this.track(new THREE.CylinderGeometry(0.16, 0.29, 0.46, 18));
-    const skirt = new THREE.Mesh(skirtGeo, tunicMat);
-    skirt.position.y = 0.63;
-    skirt.castShadow = true;
-    skirt.receiveShadow = true;
-    bodyPivot.add(skirt);
+    // =====================================================================
+    // 2. TAILORED VELVET TUNIC, FLUFFY HEM, SCALLOPED COLLAR & TOOL BELT
+    // =====================================================================
+    const tunicProfile: THREE.Vector2[] = [
+      new THREE.Vector2(0.01, 0.39),
+      new THREE.Vector2(0.285, 0.395), // Flared pleated skirt hem
+      new THREE.Vector2(0.258, 0.48),
+      new THREE.Vector2(0.206, 0.575), // Cinched tailored waist under belt
+      new THREE.Vector2(0.225, 0.69), // Sculpted chest
+      new THREE.Vector2(0.21, 0.8), // Padded shoulders
+      new THREE.Vector2(0.145, 0.865), // Neckline
+      new THREE.Vector2(0.068, 0.88),
+    ];
+    const tunicGeo = this.track(new THREE.LatheGeometry(tunicProfile, 26));
+    // Add subtle skirt pleat flutes around lower hem
+    const tPos = tunicGeo.attributes.position;
+    for (let i = 0; i < tPos.count; i++) {
+      const vx = tPos.getX(i);
+      const vy = tPos.getY(i);
+      const vz = tPos.getZ(i);
+      if (vy < 0.56) {
+        const pleatWeight = smoothstep(0.56, 0.4, vy);
+        const angle = Math.atan2(vz, vx);
+        const flute = 1 + Math.sin(angle * 10) * 0.032 * pleatWeight;
+        tPos.setXYZ(i, vx * flute, vy, vz * flute);
+      }
+    }
+    tunicGeo.computeVertexNormals();
 
-    // White fluffy hem trim ring
-    const hemFurGeo = this.track(new THREE.TorusGeometry(0.285, 0.042, 10, 24));
-    hemFurGeo.rotateX(Math.PI / 2);
-    const hemFur = new THREE.Mesh(hemFurGeo, furMat);
-    hemFur.position.y = 0.41;
-    bodyPivot.add(hemFur);
+    const tunicMesh = new THREE.Mesh(tunicGeo, tunicMat);
+    tunicMesh.castShadow = true;
+    tunicMesh.receiveShadow = true;
+    bodyPivot.add(tunicMesh);
 
-    // Leather belt + gleaming golden buckle
-    const beltGeo = this.track(new THREE.CylinderGeometry(0.225, 0.24, 0.075, 18));
-    const belt = new THREE.Mesh(beltGeo, beltMat);
-    belt.position.y = 0.57;
-    bodyPivot.add(belt);
+    // Hulp-Elf wears a tailored buttoned crimson velvet waistcoat layered over emerald sleeves!
+    if (role === 'helper') {
+      const vestProfile: THREE.Vector2[] = [
+        new THREE.Vector2(0.218, 0.56),
+        new THREE.Vector2(0.236, 0.69),
+        new THREE.Vector2(0.218, 0.805),
+        new THREE.Vector2(0.155, 0.86),
+      ];
+      const vestGeo = this.track(new THREE.LatheGeometry(vestProfile, 24));
+      const vest = new THREE.Mesh(vestGeo, crimsonVelvetMat);
+      vest.castShadow = true;
+      bodyPivot.add(vest);
+    }
 
-    const buckleFrameGeo = this.track(new THREE.BoxGeometry(0.115, 0.095, 0.04));
-    const buckle = new THREE.Mesh(buckleFrameGeo, goldMat);
-    buckle.position.set(0, 0.57, 0.225);
-    bodyPivot.add(buckle);
+    // Stitched front button placket + beveled brass coat buttons
+    const placketGeo = this.track(new THREE.BoxGeometry(0.052, 0.25, 0.02));
+    const placket = new THREE.Mesh(placketGeo, role === 'helper' ? crimsonVelvetMat : tunicMat);
+    placket.position.set(0, 0.72, 0.216);
+    placket.rotation.x = -0.06;
+    bodyPivot.add(placket);
 
-    const buckleCenterGeo = this.track(new THREE.BoxGeometry(0.06, 0.05, 0.046));
-    const buckleInner = new THREE.Mesh(buckleCenterGeo, beltMat);
-    buckleInner.position.set(0, 0.57, 0.228);
-    bodyPivot.add(buckleInner);
-
-    // Two gold tunic buttons above belt
-    const btnGeo = this.track(new THREE.SphereGeometry(0.025, 10, 8));
-    for (let b = 0; b < 2; b++) {
-      const btn = new THREE.Mesh(btnGeo, goldMat);
-      btn.position.set(0, 0.68 + b * 0.095, 0.19 - b * 0.015);
+    const btnGeo = this.track(new THREE.CylinderGeometry(0.021, 0.024, 0.014, 14));
+    btnGeo.rotateX(Math.PI / 2);
+    for (let b = 0; b < 3; b++) {
+      const btn = new THREE.Mesh(btnGeo, this.brushedGoldMat);
+      btn.position.set(0, 0.64 + b * 0.072, 0.224 - b * 0.005);
       bodyPivot.add(btn);
     }
 
-    // Fluffy fur neck collar (plus striped scarf for Inspector-Elf!)
-    const collarGeo = this.track(new THREE.TorusGeometry(0.165, 0.048, 10, 20));
-    collarGeo.rotateX(Math.PI / 2);
-    const collar = new THREE.Mesh(collarGeo, furMat);
-    collar.position.y = 0.855;
-    bodyPivot.add(collar);
+    // Fluffy clustered shearling skirt hem
+    const hemFur = this.buildFluffyFurRing(0.282, 0.04, 20, role === 'chef' ? 3 : role === 'inspector' ? 29 : 53);
+    hemFur.position.y = 0.405;
+    bodyPivot.add(hemFur);
 
+    // Stitched brown leather belt + beveled 3D brass buckle + prong + hip leather tool pouch!
+    const beltGeo = this.track(new THREE.CylinderGeometry(0.218, 0.232, 0.078, 24));
+    const belt = new THREE.Mesh(beltGeo, this.beltLeatherMat);
+    belt.position.y = 0.57;
+    belt.castShadow = true;
+    bodyPivot.add(belt);
+
+    const buckleGroup = new THREE.Group();
+    buckleGroup.position.set(0, 0.57, 0.222);
+    bodyPivot.add(buckleGroup);
+
+    const bTopGeo = this.track(new THREE.BoxGeometry(0.118, 0.022, 0.028));
+    const bSideGeo = this.track(new THREE.BoxGeometry(0.022, 0.096, 0.028));
+    const bTop = new THREE.Mesh(bTopGeo, this.brushedGoldMat);
+    bTop.position.y = 0.037;
+    const bBot = new THREE.Mesh(bTopGeo, this.brushedGoldMat);
+    bBot.position.y = -0.037;
+    const bLeft = new THREE.Mesh(bSideGeo, this.brushedGoldMat);
+    bLeft.position.x = -0.048;
+    const bRight = new THREE.Mesh(bSideGeo, this.brushedGoldMat);
+    bRight.position.x = 0.048;
+    const bProng = new THREE.Mesh(
+      this.track(new THREE.BoxGeometry(0.052, 0.012, 0.032)),
+      this.brushedGoldMat
+    );
+    bProng.position.x = -0.018;
+    buckleGroup.add(bTop, bBot, bLeft, bRight, bProng);
+
+    // Stitched leather side utility pouch with protruding miniature workshop tool!
+    const pouchGroup = new THREE.Group();
+    const pouchSide = role === 'inspector' ? -1 : 1;
+    pouchGroup.position.set(pouchSide * 0.235, 0.54, 0.055);
+    pouchGroup.rotation.y = pouchSide * 1.25;
+    bodyPivot.add(pouchGroup);
+
+    const pouchBody = new THREE.Mesh(
+      this.track(new THREE.BoxGeometry(0.105, 0.115, 0.055)),
+      this.beltLeatherMat
+    );
+    pouchBody.castShadow = true;
+    pouchGroup.add(pouchBody);
+
+    const pouchFlap = new THREE.Mesh(
+      this.track(new THREE.BoxGeometry(0.11, 0.042, 0.062)),
+      this.beltLeatherMat
+    );
+    pouchFlap.position.set(0, 0.042, 0.004);
+    pouchGroup.add(pouchFlap);
+
+    const pouchStud = new THREE.Mesh(
+      this.track(new THREE.SphereGeometry(0.013, 8, 8)),
+      this.brushedGoldMat
+    );
+    pouchStud.position.set(0, 0.035, 0.034);
+    pouchGroup.add(pouchStud);
+
+    // Tiny protruding brass screwdriver tucked cleanly in the side leather pouch
+    const miniTool = new THREE.Mesh(
+      this.track(new THREE.CylinderGeometry(0.012, 0.014, 0.085, 8)),
+      this.hickoryMat
+    );
+    miniTool.position.set(0.025, 0.078, -0.005);
+    miniTool.rotation.z = -0.22;
+    pouchGroup.add(miniTool);
+
+    // Festive scalloped zig-zag elf capelet collar with brass jingle bells + shearling neck trim
+    const capeletMat = role === 'chef' ? crimsonVelvetMat : role === 'helper' ? tunicMat : crimsonVelvetMat;
+    const scallopedCollar = this.buildScallopedCollar(capeletMat, 8);
+    scallopedCollar.position.y = 0.85;
+    bodyPivot.add(scallopedCollar);
+
+    const neckFur = this.buildFluffyFurRing(0.145, 0.034, 14, 83);
+    neckFur.position.y = 0.875;
+    bodyPivot.add(neckFur);
+
+    // Sculpted neck cylinder bridging torso to Pixar head
+    const neck = new THREE.Mesh(
+      this.track(new THREE.CylinderGeometry(0.068, 0.078, 0.11, 14)),
+      plainSkinMat
+    );
+    neck.position.y = 0.915;
+    bodyPivot.add(neck);
+
+    // Inspecteur-Elf signature draped knitted red-and-cream striped scarf with tasseled tails!
     if (role === 'inspector') {
-      const scarfMat = this.track(
-        new THREE.MeshStandardMaterial({
-          map: scarfTex,
-          roughness: 0.85,
-        })
-      );
-      const scarfRingGeo = this.track(new THREE.TorusGeometry(0.18, 0.046, 10, 20));
-      scarfRingGeo.rotateX(Math.PI / 2);
-      const scarfRing = new THREE.Mesh(scarfRingGeo, scarfMat);
-      scarfRing.position.y = 0.875;
-      bodyPivot.add(scarfRing);
+      const scarfLoopGeo = this.track(new THREE.TorusGeometry(0.165, 0.044, 12, 24));
+      scarfLoopGeo.rotateX(Math.PI / 2);
+      const scarfLoop = new THREE.Mesh(scarfLoopGeo, this.scarfMat);
+      scarfLoop.position.y = 0.895;
+      scarfLoop.castShadow = true;
+      bodyPivot.add(scarfLoop);
 
-      const scarfTailGeo = this.track(new THREE.BoxGeometry(0.085, 0.24, 0.032));
-      const scarfTail = new THREE.Mesh(scarfTailGeo, scarfMat);
-      scarfTail.position.set(0.12, 0.74, 0.175);
-      scarfTail.rotation.z = -0.18;
-      scarfTail.rotation.x = -0.15;
-      bodyPivot.add(scarfTail);
+      // Front draped scarf tail with fringe tassels
+      const frontTailGeo = this.track(
+        this.createSlouchHatGeometry(
+          [
+            new THREE.Vector3(0.095, 0.885, 0.145),
+            new THREE.Vector3(0.118, 0.77, 0.212),
+            new THREE.Vector3(0.132, 0.65, 0.228),
+            new THREE.Vector3(0.125, 0.56, 0.242),
+          ],
+          [0.042, 0.045, 0.048, 0.044],
+          10
+        )
+      );
+      const frontTail = new THREE.Mesh(frontTailGeo, this.scarfMat);
+      frontTail.scale.set(1.0, 1.0, 0.55);
+      frontTail.position.z = 0.11;
+      frontTail.castShadow = true;
+      bodyPivot.add(frontTail);
+
+      // Back draped scarf tail
+      const backTailGeo = this.track(
+        this.createSlouchHatGeometry(
+          [
+            new THREE.Vector3(-0.085, 0.88, -0.145),
+            new THREE.Vector3(-0.105, 0.76, -0.195),
+            new THREE.Vector3(-0.115, 0.64, -0.21),
+          ],
+          [0.038, 0.042, 0.044],
+          10
+        )
+      );
+      const backTail = new THREE.Mesh(backTailGeo, this.scarfMat);
+      backTail.scale.set(1.0, 1.0, 0.55);
+      backTail.position.z = -0.09;
+      bodyPivot.add(backTail);
+
+      // Tiny cream knitted fringe tassels at front scarf tip
+      const tasselGeo = this.track(new THREE.CylinderGeometry(0.006, 0.005, 0.045, 6));
+      for (let t = -1; t <= 1; t++) {
+        const tassel = new THREE.Mesh(tasselGeo, this.furMat);
+        tassel.position.set(0.125 + t * 0.022, 0.53, 0.24);
+        bodyPivot.add(tassel);
+      }
     }
 
-    // 3. Articulated Left & Right Arms + Mittens + Signature Props
-    const armGeo = this.track(new THREE.CylinderGeometry(0.058, 0.048, 0.28, 10));
-    const cuffGeo = this.track(new THREE.TorusGeometry(0.054, 0.024, 8, 14));
-    cuffGeo.rotateX(Math.PI / 2);
-    const mittenGeo = this.track(new THREE.SphereGeometry(0.068, 12, 10));
-    const thumbGeo = this.track(new THREE.SphereGeometry(0.03, 8, 8));
+    // =====================================================================
+    // 3. ARTICULATED MULTI-JOINT ARMS (Shoulder -> Elbow -> Fur Cuff -> Gloved Hand)
+    // =====================================================================
+    const shoulderCapGeo = this.track(new THREE.SphereGeometry(0.068, 12, 10));
+    const upperArmGeo = this.track(new THREE.CylinderGeometry(0.058, 0.05, 0.155, 12));
+    const forearmGeo = this.track(new THREE.CylinderGeometry(0.05, 0.044, 0.15, 12));
+    const palmGeo = this.track(new THREE.SphereGeometry(0.058, 12, 10));
+    const fingerBlockGeo = this.track(new THREE.CapsuleGeometry(0.036, 0.038, 6, 10));
+    const thumbGeo = this.track(new THREE.CapsuleGeometry(0.019, 0.034, 6, 8));
 
-    const buildArm = (side: -1 | 1): THREE.Group => {
-      const pivot = new THREE.Group();
-      pivot.position.set(side * 0.22, 0.79, 0.02);
+    const buildArm = (side: -1 | 1): { shoulder: THREE.Group; elbow: THREE.Group } => {
+      const shoulder = new THREE.Group();
+      shoulder.position.set(side * 0.228, 0.795, 0.015);
 
-      const sleeve = new THREE.Mesh(armGeo, sleeveMat);
-      sleeve.position.y = -0.13;
-      sleeve.castShadow = true;
-      pivot.add(sleeve);
+      const cap = new THREE.Mesh(shoulderCapGeo, tunicMat);
+      shoulder.add(cap);
 
-      const cuff = new THREE.Mesh(cuffGeo, furMat);
-      cuff.position.y = -0.26;
-      pivot.add(cuff);
+      const upperArm = new THREE.Mesh(upperArmGeo, tunicMat);
+      upperArm.position.y = -0.075;
+      upperArm.castShadow = true;
+      shoulder.add(upperArm);
 
-      const mitten = new THREE.Mesh(mittenGeo, mittenMat);
-      mitten.scale.set(0.95, 1.15, 0.95);
-      mitten.position.y = -0.325;
-      pivot.add(mitten);
+      const elbow = new THREE.Group();
+      elbow.position.set(0, -0.15, 0);
+      shoulder.add(elbow);
 
-      const thumb = new THREE.Mesh(thumbGeo, mittenMat);
-      thumb.position.set(-side * 0.045, -0.31, 0.04);
-      pivot.add(thumb);
+      const forearm = new THREE.Mesh(forearmGeo, tunicMat);
+      forearm.position.y = -0.072;
+      forearm.castShadow = true;
+      elbow.add(forearm);
 
-      return pivot;
+      const wristFur = this.buildFluffyFurRing(0.054, 0.022, 9, side * 31 + 5);
+      wristFur.position.y = -0.142;
+      elbow.add(wristFur);
+
+      // Sculpted gloved hand with contoured palm, curled finger pad & thumb
+      const palm = new THREE.Mesh(palmGeo, gloveMat);
+      palm.scale.set(0.92, 1.05, 0.85);
+      palm.position.set(0, -0.19, 0.008);
+      palm.castShadow = true;
+      elbow.add(palm);
+
+      const fingers = new THREE.Mesh(fingerBlockGeo, gloveMat);
+      fingers.position.set(0, -0.222, 0.022);
+      fingers.rotation.x = 0.35;
+      fingers.rotation.z = Math.PI / 2;
+      elbow.add(fingers);
+
+      const thumb = new THREE.Mesh(thumbGeo, gloveMat);
+      thumb.position.set(-side * 0.044, -0.185, 0.036);
+      thumb.rotation.set(0.45, 0, side * 0.48);
+      elbow.add(thumb);
+
+      return { shoulder, elbow };
     };
 
-    const leftArmPivot = buildArm(-1);
-    const rightArmPivot = buildArm(1);
-    bodyPivot.add(leftArmPivot, rightArmPivot);
+    const leftArm = buildArm(-1);
+    const rightArm = buildArm(1);
+    bodyPivot.add(leftArm.shoulder, rightArm.shoulder);
 
-    // Attach role-specific signature 3D tools
+    // Attach Blender-grade role-specific workshop props cleanly to forearm/hand
     let propRight: THREE.Group | null = null;
     let propLeft: THREE.Group | null = null;
 
     if (role === 'chef') {
-      propRight = this.buildGoldenWrench(goldMat);
-      propRight.position.set(0, -0.33, 0.05);
-      rightArmPivot.add(propRight);
+      propRight = this.buildForgedMechanicWrench();
+      propRight.position.set(0, -0.2, 0.045);
+      rightArm.elbow.add(propRight);
     } else if (role === 'inspector') {
-      propRight = this.buildMagnifyingGlass(goldMat);
-      propRight.position.set(0, -0.33, 0.05);
-      rightArmPivot.add(propRight);
+      propRight = this.buildMagnifyingGlass();
+      propRight.position.set(0, -0.2, 0.045);
+      rightArm.elbow.add(propRight);
 
       propLeft = this.buildClipboard();
-      propLeft.position.set(0.03, -0.33, 0.06);
-      leftArmPivot.add(propLeft);
+      propLeft.position.set(0.02, -0.2, 0.055);
+      leftArm.elbow.add(propLeft);
     } else {
-      propRight = this.buildRepairMallet(goldMat);
-      propRight.position.set(0, -0.33, 0.05);
-      rightArmPivot.add(propRight);
+      propRight = this.buildRepairMallet();
+      propRight.position.set(0, -0.2, 0.045);
+      rightArm.elbow.add(propRight);
     }
 
-    // 4. Expressive Head, Rosy Cheeks, Glossy Catchlight Eyes, Pointy Elf Ears & Tall Hat
+    // =====================================================================
+    // 4. ANATOMICALLY SCULPTED PIXAR HEAD, MULTI-LAYER EYES, BLINKING LIDS,
+    //    ACTING EYEBROWS, TALKING MOUTH, STYLIZED HAIR & SLOUCHING ELF HAT
+    // =====================================================================
     const headPivot = new THREE.Group();
-    headPivot.position.set(0, 1.03, 0.01);
+    headPivot.position.set(0, 1.095, 0.012);
     bodyPivot.add(headPivot);
 
-    const headGeo = this.track(new THREE.SphereGeometry(0.195, 20, 16));
-    const headMesh = new THREE.Mesh(headGeo, skinMat);
-    headMesh.scale.set(1.02, 0.98, 1.0);
+    const headGeo = this.track(this.createSculptedPixarHeadGeometry());
+    const headMesh = new THREE.Mesh(headGeo, headSkinMat);
     headMesh.castShadow = true;
+    headMesh.receiveShadow = true;
     headPivot.add(headMesh);
 
-    // Rosy pink Pixar blush cheeks
-    const cheekGeo = this.track(new THREE.SphereGeometry(0.044, 10, 8));
-    for (const side of [-1, 1] as const) {
-      const cheek = new THREE.Mesh(cheekGeo, blushMat);
-      cheek.scale.set(1.15, 0.72, 0.55);
-      cheek.position.set(side * 0.115, -0.025, 0.155);
-      headPivot.add(cheek);
-    }
+    // Sculpted upturned Pixar nose (bridge + warm rosy rounded tip + tiny nostrils)
+    const noseGroup = new THREE.Group();
+    noseGroup.position.set(0, -0.015, 0.186);
+    headPivot.add(noseGroup);
 
-    // Cute button nose
-    const noseGeo = this.track(new THREE.SphereGeometry(0.034, 10, 8));
-    const nose = new THREE.Mesh(noseGeo, blushMat);
-    nose.position.set(0, -0.01, 0.198);
-    headPivot.add(nose);
+    const noseBridge = new THREE.Mesh(
+      this.track(new THREE.CapsuleGeometry(0.018, 0.026, 6, 10)),
+      plainSkinMat
+    );
+    noseBridge.position.set(0, 0.012, -0.008);
+    noseBridge.rotation.x = -0.32;
+    noseGroup.add(noseBridge);
 
-    // Bright glossy dark eyes with crisp white catchlights + cheerful eyebrows
-    const eyeGeo = this.track(new THREE.SphereGeometry(0.031, 12, 10));
-    const catchlightGeo = this.track(new THREE.SphereGeometry(0.011, 8, 6));
-    const browGeo = this.track(new THREE.BoxGeometry(0.056, 0.016, 0.018));
-    const browMat = this.track(
+    const noseTip = new THREE.Mesh(
+      this.track(new THREE.SphereGeometry(0.029, 14, 10)),
+      noseTipMat
+    );
+    noseTip.scale.set(1.12, 0.88, 1.08);
+    noseTip.position.set(0, -0.003, 0.012);
+    noseTip.castShadow = true;
+    noseGroup.add(noseTip);
+
+    // Unique hand-painted iris texture per elf!
+    const irisTex =
+      role === 'chef'
+        ? this.createIrisTexture('#b87424', '#4d2708', '#f0bf62')
+        : role === 'inspector'
+          ? this.createIrisTexture('#2c74b4', '#0e2d52', '#8dd4fa')
+          : this.createIrisTexture('#23854d', '#0b381f', '#80e6a4');
+
+    const irisMat = this.track(
       new THREE.MeshStandardMaterial({
-        color: role === 'inspector' ? 0x5c361e : 0x3b2112,
-        roughness: 0.8,
+        map: irisTex,
+        roughness: 0.14,
+        metalness: 0.06,
       })
     );
-    for (const side of [-1, 1] as const) {
-      const eye = new THREE.Mesh(eyeGeo, eyeMat);
-      eye.position.set(side * 0.072, 0.036, 0.168);
-      headPivot.add(eye);
 
-      const catchlight = new THREE.Mesh(catchlightGeo, whiteGlossMat);
-      catchlight.position.set(side * 0.072 + 0.01, 0.048, 0.194);
-      headPivot.add(catchlight);
-
-      const brow = new THREE.Mesh(browGeo, browMat);
-      brow.position.set(side * 0.074, 0.088, 0.172);
-      brow.rotation.z = side * -0.14;
-      headPivot.add(brow);
-    }
-
-    // Cheerful little curved smile
-    const smileGeo = this.track(new THREE.TorusGeometry(0.045, 0.01, 8, 12, Math.PI));
-    const smileMat = this.track(
-      new THREE.MeshStandardMaterial({
-        color: 0x7d2930,
-        roughness: 0.6,
-      })
+    const scleraGeo = this.track(new THREE.SphereGeometry(0.04, 16, 14));
+    const irisDiscGeo = this.track(new THREE.CircleGeometry(0.0255, 20));
+    const corneaDomeGeo = this.track(new THREE.SphereGeometry(0.0422, 16, 12));
+    const catchMainGeo = this.track(new THREE.SphereGeometry(0.0072, 8, 6));
+    const catchSubGeo = this.track(new THREE.SphereGeometry(0.004, 6, 6));
+    const upperLidGeo = this.track(
+      new THREE.SphereGeometry(0.0435, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.52)
     );
-    const smile = new THREE.Mesh(smileGeo, smileMat);
-    smile.position.set(0, -0.055, 0.172);
-    smile.rotation.z = Math.PI;
-    headPivot.add(smile);
+    const lowerLidGeo = this.track(
+      new THREE.SphereGeometry(0.043, 16, 8, 0, Math.PI * 2, Math.PI * 0.62, Math.PI * 0.38)
+    );
+    const lashRimGeo = this.track(new THREE.TorusGeometry(0.0435, 0.0045, 6, 16, Math.PI * 0.92));
+    const lashMat = this.track(new THREE.MeshStandardMaterial({ color: 0x22140f, roughness: 0.7 }));
 
-    // Pointy elf ears angled jauntily outward
-    const earGeo = this.track(new THREE.ConeGeometry(0.042, 0.16, 10));
+    const buildEye = (
+      side: -1 | 1
+    ): { upperLid: THREE.Group; lowerLid: THREE.Group } => {
+      const eyeGroup = new THREE.Group();
+      // Recessed cleanly into the sculpted orbital sockets with subtle Z flattening so
+      // sclera/cornea never poke past the cheek silhouette in 3/4 or side profile!
+      eyeGroup.position.set(side * 0.066, 0.028, 0.128);
+      eyeGroup.scale.set(1.0, 1.0, 0.84);
+      eyeGroup.rotation.y = side * 0.18;
+      headPivot.add(eyeGroup);
+
+      const sclera = new THREE.Mesh(scleraGeo, this.scleraMat);
+      eyeGroup.add(sclera);
+
+      const iris = new THREE.Mesh(irisDiscGeo, irisMat);
+      iris.position.set(0, 0, 0.0365);
+      eyeGroup.add(iris);
+
+      const cornea = new THREE.Mesh(corneaDomeGeo, this.corneaMat);
+      eyeGroup.add(cornea);
+
+      // Twin crisp glossy specular catchlights
+      const catchMain = new THREE.Mesh(catchMainGeo, this.catchlightMat);
+      catchMain.position.set(0.011, 0.012, 0.0385);
+      eyeGroup.add(catchMain);
+
+      const catchSub = new THREE.Mesh(catchSubGeo, this.catchlightMat);
+      catchSub.position.set(-0.01, -0.009, 0.039);
+      eyeGroup.add(catchSub);
+
+      // Animated curved upper eyelid + dark eyelash rim
+      const upperLid = new THREE.Group();
+      const upperShell = new THREE.Mesh(upperLidGeo, plainSkinMat);
+      upperLid.add(upperShell);
+
+      const lash = new THREE.Mesh(lashRimGeo, lashMat);
+      lash.rotation.x = Math.PI / 2;
+      lash.rotation.z = Math.PI * 0.04;
+      upperLid.add(lash);
+      upperLid.rotation.x = -0.52; // Naturally open at rest
+      eyeGroup.add(upperLid);
+
+      // Animated curved lower eyelid for warm cheerful squinting
+      const lowerLid = new THREE.Group();
+      const lowerShell = new THREE.Mesh(lowerLidGeo, plainSkinMat);
+      lowerLid.add(lowerShell);
+      lowerLid.rotation.x = 0.22;
+      eyeGroup.add(lowerLid);
+
+      return { upperLid, lowerLid };
+    };
+
+    const leftEye = buildEye(-1);
+    const rightEye = buildEye(1);
+
+    // Articulated sculpted curved eyebrows in matching hair color!
+    const buildBrow = (side: -1 | 1): THREE.Group => {
+      const pivot = new THREE.Group();
+      pivot.position.set(side * 0.068, 0.088, 0.168);
+      pivot.rotation.y = side * 0.2;
+      headPivot.add(pivot);
+
+      const browCurve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(-side * 0.034, -0.005, 0.004),
+        new THREE.Vector3(0, 0.009, 0.012),
+        new THREE.Vector3(side * 0.036, -0.007, -0.004),
+      ]);
+      const browGeo = this.track(new THREE.TubeGeometry(browCurve, 10, 0.011, 8, false));
+      const brow = new THREE.Mesh(browGeo, hairMat);
+      brow.scale.set(1, 0.85, 0.72);
+      pivot.add(brow);
+      return pivot;
+    };
+
+    const leftBrowPivot = buildBrow(-1);
+    const rightBrowPivot = buildBrow(1);
+
+    // Expressive animated sculpted mouth (upper Cupid's bow lip + lower lip + dark mouth interior)
+    const mouthGroup = new THREE.Group();
+    mouthGroup.position.set(0, -0.072, 0.172);
+    headPivot.add(mouthGroup);
+
+    const upperLipCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(-0.044, 0.006, -0.008),
+      new THREE.Vector3(-0.015, 0.001, 0.008),
+      new THREE.Vector3(0, 0.004, 0.011),
+      new THREE.Vector3(0.015, 0.001, 0.008),
+      new THREE.Vector3(0.044, 0.006, -0.008),
+    ]);
+    const mouthUpperLip = new THREE.Mesh(
+      this.track(new THREE.TubeGeometry(upperLipCurve, 12, 0.0082, 8, false)),
+      this.lipMat
+    );
+    mouthGroup.add(mouthUpperLip);
+
+    const lowerLipCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(-0.04, 0.004, -0.008),
+      new THREE.Vector3(0, -0.013, 0.009),
+      new THREE.Vector3(0.04, 0.004, -0.008),
+    ]);
+    const mouthLowerLip = new THREE.Mesh(
+      this.track(new THREE.TubeGeometry(lowerLipCurve, 12, 0.0095, 8, false)),
+      this.lipMat
+    );
+    mouthGroup.add(mouthLowerLip);
+
+    const mouthInterior = new THREE.Mesh(
+      this.track(new THREE.SphereGeometry(0.032, 12, 10)),
+      this.mouthInteriorMat
+    );
+    mouthInterior.scale.set(1.12, 0.45, 0.45);
+    mouthInterior.position.set(0, -0.004, -0.004);
+    mouthInterior.visible = false;
+    mouthGroup.add(mouthInterior);
+
+    // Sculpted stylized hair tufts peeking naturally from under the hat!
+    const hairGroup = this.buildStylizedHair(role, hairMat);
+    headPivot.add(hairGroup);
+
+    // Detailed sculpted pointy elf ears!
     for (const side of [-1, 1] as const) {
-      const ear = new THREE.Mesh(earGeo, skinMat);
-      ear.position.set(side * 0.215, 0.015, 0.0);
-      ear.rotation.z = side * -1.22;
-      ear.rotation.y = side * -0.25;
+      const ear = this.buildPointyElfEar(side, plainSkinMat, noseTipMat);
+      ear.position.set(side * 0.184, 0.005, -0.005);
+      ear.rotation.y = side * -0.34;
+      ear.rotation.z = side * 0.08;
       headPivot.add(ear);
     }
 
-    // Tall Pointed Christmas Elf Hat with fluffy fur cuff & bouncy white pom-pom
-    const hatGroup = new THREE.Group();
-    hatGroup.position.set(0, 0.13, -0.01);
-    hatGroup.rotation.x = -0.14;
-    headPivot.add(hatGroup);
-
-    const hatCuffGeo = this.track(new THREE.TorusGeometry(0.185, 0.052, 10, 22));
-    hatCuffGeo.rotateX(Math.PI / 2);
-    const hatCuff = new THREE.Mesh(hatCuffGeo, furMat);
-    hatGroup.add(hatCuff);
-
-    const hatBaseGeo = this.track(new THREE.ConeGeometry(0.185, 0.30, 16));
-    const hatBase = new THREE.Mesh(hatBaseGeo, hatMat);
-    hatBase.position.y = 0.15;
-    hatBase.castShadow = true;
-    hatGroup.add(hatBase);
-
-    // Chef-Elf signature golden brass mechanic headlamp/goggles right on the hat cuff!
-    if (role === 'chef') {
-      const strapGeo = this.track(new THREE.TorusGeometry(0.195, 0.018, 8, 22));
-      strapGeo.rotateX(Math.PI / 2);
-      const strap = new THREE.Mesh(strapGeo, beltMat);
-      strap.position.y = 0.045;
-      hatGroup.add(strap);
-
-      const goggleRimGeo = this.track(new THREE.TorusGeometry(0.052, 0.014, 10, 18));
-      const goggleLensGeo = this.track(new THREE.CircleGeometry(0.048, 16));
-      const goggleLensMat = this.track(
-        new THREE.MeshStandardMaterial({
-          color: 0x9cecff,
-          emissive: 0xffd56e,
-          emissiveIntensity: 0.75,
-          roughness: 0.12,
-          metalness: 0.3,
-        })
-      );
-      for (const side of [-1, 1] as const) {
-        const rim = new THREE.Mesh(goggleRimGeo, goldMat);
-        rim.position.set(side * 0.068, 0.052, 0.185);
-        rim.rotation.y = side * 0.25;
-        hatGroup.add(rim);
-
-        const lens = new THREE.Mesh(goggleLensGeo, goggleLensMat);
-        lens.position.set(side * 0.068, 0.052, 0.192);
-        lens.rotation.y = side * 0.25;
-        hatGroup.add(lens);
-      }
+    // Hulp-Elf signature yellow wooden carpenter pencil tucked adorably behind their right ear!
+    if (role === 'helper') {
+      const pencil = this.buildCarpenterPencil();
+      pencil.position.set(0.202, 0.045, -0.005);
+      pencil.rotation.set(0.32, 0.18, -0.18);
+      headPivot.add(pencil);
     }
 
-    // Bent drooping upper elf hat tip + bouncy pom-pom
+    // Organic slouching knitted/velvet elf hat with clustered fur cuff & bouncing pom-pom!
+    const hatGroup = new THREE.Group();
+    hatGroup.position.set(0, 0.138, -0.014);
+    hatGroup.rotation.x = -0.16;
+    headPivot.add(hatGroup);
+
+    const hatFurCuff = this.buildFluffyFurRing(0.188, 0.052, 18, role === 'chef' ? 19 : role === 'inspector' ? 43 : 67);
+    hatGroup.add(hatFurCuff);
+
+    const hatLowerGeo = this.track(
+      this.createSlouchHatGeometry(
+        [
+          new THREE.Vector3(0, 0.0, 0),
+          new THREE.Vector3(0, 0.11, -0.025),
+          new THREE.Vector3(role === 'inspector' ? 0.035 : -0.035, 0.23, -0.065),
+        ],
+        [0.195, 0.155, 0.098],
+        22
+      )
+    );
+    const hatLower = new THREE.Mesh(hatLowerGeo, hatMat);
+    hatLower.castShadow = true;
+    hatGroup.add(hatLower);
+
+    // Chef-Elf signature steampunk workshop brass goggles pushed onto the fur hat cuff!
+    if (role === 'chef') {
+      const goggles = this.buildSteampunkGoggles();
+      goggles.position.set(0, 0.042, 0.0);
+      hatGroup.add(goggles);
+    }
+
+    // Organic drooping slouching upper hat tail + fluffy multi-sphere pom-pom
+    const hatBaseRotZ = role === 'chef' ? -0.44 : role === 'inspector' ? 0.42 : -0.34;
     const hatTipPivot = new THREE.Group();
-    hatTipPivot.position.set(0, 0.24, 0);
-    hatTipPivot.rotation.z = role === 'chef' ? -0.45 : role === 'inspector' ? 0.42 : -0.35;
-    hatTipPivot.rotation.x = -0.25;
+    hatTipPivot.position.set(role === 'inspector' ? 0.035 : -0.035, 0.225, -0.065);
+    hatTipPivot.rotation.z = hatBaseRotZ;
+    hatTipPivot.rotation.x = -0.22;
     hatGroup.add(hatTipPivot);
 
-    const hatUpperGeo = this.track(new THREE.ConeGeometry(0.095, 0.28, 12));
-    const hatUpper = new THREE.Mesh(hatUpperGeo, hatMat);
-    hatUpper.position.y = 0.12;
-    hatTipPivot.add(hatUpper);
+    const hatTailGeo = this.track(
+      this.createSlouchHatGeometry(
+        [
+          new THREE.Vector3(0, 0.0, 0),
+          new THREE.Vector3(role === 'inspector' ? 0.05 : -0.05, 0.12, -0.04),
+          new THREE.Vector3(role === 'inspector' ? 0.12 : -0.12, 0.21, -0.09),
+          new THREE.Vector3(role === 'inspector' ? 0.18 : -0.18, 0.24, -0.14),
+        ],
+        [0.098, 0.072, 0.042, 0.015],
+        16
+      )
+    );
+    const hatTail = new THREE.Mesh(hatTailGeo, hatMat);
+    hatTail.castShadow = true;
+    hatTipPivot.add(hatTail);
 
-    const pomGeo = this.track(new THREE.SphereGeometry(0.062, 12, 10));
-    const pom = new THREE.Mesh(pomGeo, furMat);
-    pom.position.y = 0.27;
-    hatTipPivot.add(pom);
+    const pomPom = this.buildFluffyPomPom(0.064);
+    pomPom.position.set(role === 'inspector' ? 0.185 : -0.185, 0.245, -0.145);
+    hatTipPivot.add(pomPom);
 
-    // 5. Floating 3D Comic Speech / Thought Bubble Sprite
+    // =====================================================================
+    // 5. CRISP NON-BLOWN-OUT COMIC SPEECH / THOUGHT BUBBLE SPRITE
+    // =====================================================================
     const bubbleMat = this.track(
       new THREE.SpriteMaterial({
         map: this.bubbleTextures.question,
         transparent: true,
         depthWrite: false,
         depthTest: false,
+        toneMapped: true,
       })
     );
     const bubbleSprite = new THREE.Sprite(bubbleMat);
-    bubbleSprite.position.set(0, 1.92, 0.06);
+    bubbleSprite.position.set(0, 1.98, 0.06);
     bubbleSprite.scale.set(0.001, 0.001, 1);
     bubbleSprite.renderOrder = 20;
     bubbleSprite.visible = false;
@@ -747,10 +2324,30 @@ export class ElfRescueSquad {
       bodyPivot,
       headPivot,
       hatTipPivot,
-      leftLegPivot,
-      rightLegPivot,
-      leftArmPivot,
-      rightArmPivot,
+      hatBaseRotZ,
+      hatTipVelZ: 0,
+      hatTipAngleZ: 0,
+      leftLegPivot: leftLeg.hip,
+      rightLegPivot: rightLeg.hip,
+      leftKneePivot: leftLeg.knee,
+      rightKneePivot: rightLeg.knee,
+      leftArmPivot: leftArm.shoulder,
+      rightArmPivot: rightArm.shoulder,
+      leftElbowPivot: leftArm.elbow,
+      rightElbowPivot: rightArm.elbow,
+      leftUpperLid: leftEye.upperLid,
+      rightUpperLid: rightEye.upperLid,
+      leftLowerLid: leftEye.lowerLid,
+      rightLowerLid: rightEye.lowerLid,
+      leftBrowPivot,
+      rightBrowPivot,
+      mouthGroup,
+      mouthUpperLip,
+      mouthLowerLip,
+      mouthInterior,
+      blinkTimer: role === 'chef' ? 0.8 : role === 'inspector' ? 2.1 : 3.3,
+      blinkInterval: role === 'chef' ? 3.2 : role === 'inspector' ? 4.1 : 2.8,
+      blinkDuration: 0.16,
       propRight,
       propLeft,
       bubbleSprite,
@@ -759,127 +2356,519 @@ export class ElfRescueSquad {
       bubbleScale: 0,
       currentPos: new THREE.Vector3(),
       currentRotY: 0,
+      lastWorldY: 0,
     };
   }
 
-  private buildGoldenWrench(goldMat: THREE.Material): THREE.Group {
-    const g = new THREE.Group();
-    // Extends along local +Z from mitten so it stands cleanly forward/upright when arm reaches forward
-    const shaftGeo = this.track(new THREE.BoxGeometry(0.05, 0.026, 0.40));
-    const shaft = new THREE.Mesh(shaftGeo, goldMat);
-    shaft.position.set(0, -0.04, 0.18);
-    g.add(shaft);
+  // =========================================================================
+  // BLENDER-GRADE HERO PROPS
+  // =========================================================================
 
-    const jawGeo = this.track(new THREE.TorusGeometry(0.092, 0.026, 8, 16, Math.PI * 1.48));
-    const jaw = new THREE.Mesh(jawGeo, goldMat);
-    jaw.position.set(0, -0.04, 0.41);
-    jaw.rotation.set(Math.PI / 2, 0, Math.PI * 0.76);
-    g.add(jaw);
+  /**
+   * Steampunk workshop brass goggles pushed onto Chef-Elf's hat cuff.
+   */
+  private buildSteampunkGoggles(): THREE.Group {
+    const g = new THREE.Group();
+
+    const strapGeo = this.track(new THREE.TorusGeometry(0.196, 0.02, 10, 26));
+    strapGeo.rotateX(Math.PI / 2);
+    const strap = new THREE.Mesh(strapGeo, this.beltLeatherMat);
+    g.add(strap);
+
+    const lensMat = this.track(
+      new THREE.MeshPhysicalMaterial({
+        color: 0x3ea8be,
+        emissive: 0x3a6a78,
+        emissiveIntensity: 0.35,
+        roughness: 0.06,
+        metalness: 0.25,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.04,
+      })
+    );
+
+    const barrelGeo = this.track(new THREE.CylinderGeometry(0.054, 0.058, 0.048, 20));
+    barrelGeo.rotateX(Math.PI / 2);
+    const bezelGeo = this.track(new THREE.TorusGeometry(0.054, 0.011, 10, 20));
+    const lensGeo = this.track(
+      new THREE.SphereGeometry(0.049, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.42)
+    );
+    lensGeo.rotateX(Math.PI / 2);
+    const rivetGeo = this.track(new THREE.SphereGeometry(0.008, 8, 6));
+
+    for (const side of [-1, 1] as const) {
+      const eyeCup = new THREE.Group();
+      eyeCup.position.set(side * 0.068, 0.012, 0.196);
+      eyeCup.rotation.y = side * 0.28;
+      g.add(eyeCup);
+
+      const barrel = new THREE.Mesh(barrelGeo, this.brushedGoldMat);
+      eyeCup.add(barrel);
+
+      const bezel = new THREE.Mesh(bezelGeo, this.brushedGoldMat);
+      bezel.position.z = 0.024;
+      eyeCup.add(bezel);
+
+      const lens = new THREE.Mesh(lensGeo, lensMat);
+      lens.position.z = 0.004;
+      eyeCup.add(lens);
+
+      // Tiny brass barrel rivets
+      for (let r = 0; r < 4; r++) {
+        const a = (r * Math.PI) / 2 + Math.PI / 4;
+        const rivet = new THREE.Mesh(rivetGeo, this.forgedSteelMat);
+        rivet.position.set(Math.cos(a) * 0.058, Math.sin(a) * 0.058, 0.006);
+        eyeCup.add(rivet);
+      }
+    }
+
+    // Center brass nose bridge linking the two goggle barrels
+    const bridge = new THREE.Mesh(
+      this.track(new THREE.CylinderGeometry(0.01, 0.01, 0.044, 8)),
+      this.brushedGoldMat
+    );
+    bridge.rotation.z = Math.PI / 2;
+    bridge.position.set(0, 0.014, 0.208);
+    g.add(bridge);
 
     return g;
   }
 
-  private buildMagnifyingGlass(goldMat: THREE.Material): THREE.Group {
+  /**
+   * Forged brushed-steel & brass open-end mechanic wrench for Chef-Elf.
+   */
+  private buildForgedMechanicWrench(): THREE.Group {
     const g = new THREE.Group();
-    const handleMat = this.track(
-      new THREE.MeshStandardMaterial({ color: 0x522d18, roughness: 0.62, metalness: 0.08 })
-    );
-    const lensMat = this.track(
-      new THREE.MeshPhysicalMaterial({
-        color: 0xd9f6ff,
-        roughness: 0.05,
-        metalness: 0.12,
-        transparent: true,
-        opacity: 0.68,
-        clearcoat: 1.0,
+
+    // Beveled forged steel shaft with recessed I-beam channel along local +Z
+    const beamGeo = this.track(new THREE.BoxGeometry(0.048, 0.022, 0.36));
+    const beam = new THREE.Mesh(beamGeo, this.forgedSteelMat);
+    beam.position.set(0, -0.02, 0.17);
+    beam.castShadow = true;
+    g.add(beam);
+
+    // Raised upper & lower flange edges creating authentic I-beam profile
+    const flangeGeo = this.track(new THREE.BoxGeometry(0.012, 0.032, 0.28));
+    for (const side of [-1, 1] as const) {
+      const flange = new THREE.Mesh(flangeGeo, this.forgedSteelMat);
+      flange.position.set(side * 0.02, -0.02, 0.17);
+      g.add(flange);
+    }
+
+    // Brass grip collar near handle base
+    const collarGeo = this.track(new THREE.BoxGeometry(0.054, 0.034, 0.058));
+    const collar = new THREE.Mesh(collarGeo, this.brushedGoldMat);
+    collar.position.set(0, -0.02, 0.06);
+    g.add(collar);
+
+    // Sculpted beveled U-jaw mechanic wrench head at front tip
+    const jawShape = new THREE.Shape();
+    jawShape.absarc(0, 0, 0.095, 0.52, Math.PI * 2 - 0.52, false);
+    jawShape.lineTo(0.026, -0.044);
+    jawShape.lineTo(0.018, 0);
+    jawShape.lineTo(0.026, 0.044);
+    jawShape.closePath();
+
+    const jawGeo = this.track(
+      new THREE.ExtrudeGeometry(jawShape, {
+        depth: 0.026,
+        bevelEnabled: true,
+        bevelThickness: 0.006,
+        bevelSize: 0.005,
+        bevelSegments: 2,
       })
     );
+    jawGeo.rotateX(Math.PI / 2);
+    jawGeo.rotateY(-Math.PI / 2 + 0.18);
+    const jaw = new THREE.Mesh(jawGeo, this.brushedGoldMat);
+    jaw.position.set(0, -0.008, 0.39);
+    jaw.castShadow = true;
+    g.add(jaw);
 
-    const handleGeo = this.track(new THREE.CylinderGeometry(0.024, 0.028, 0.22, 10));
+    // Closed box-end ring at rear tail
+    const ringGeo = this.track(new THREE.TorusGeometry(0.042, 0.014, 8, 14));
+    ringGeo.rotateX(Math.PI / 2);
+    const ring = new THREE.Mesh(ringGeo, this.forgedSteelMat);
+    ring.position.set(0, -0.02, -0.035);
+    g.add(ring);
+
+    return g;
+  }
+
+  /**
+   * Turned mahogany & brass magnifying glass with convex glossy lens for Inspecteur-Elf.
+   */
+  private buildMagnifyingGlass(): THREE.Group {
+    const g = new THREE.Group();
+
+    const handleProfile: THREE.Vector2[] = [
+      new THREE.Vector2(0.002, 0),
+      new THREE.Vector2(0.022, 0.012),
+      new THREE.Vector2(0.028, 0.07),
+      new THREE.Vector2(0.022, 0.15),
+      new THREE.Vector2(0.026, 0.195),
+      new THREE.Vector2(0.016, 0.21),
+    ];
+    const handleGeo = this.track(new THREE.LatheGeometry(handleProfile, 14));
     handleGeo.rotateX(Math.PI / 2);
-    const handle = new THREE.Mesh(handleGeo, handleMat);
-    handle.position.set(0, -0.03, 0.11);
+    const handle = new THREE.Mesh(handleGeo, this.hickoryMat);
+    handle.position.set(0, -0.02, 0.01);
+    handle.castShadow = true;
     g.add(handle);
 
-    // Lens frame perpendicular to forearm (-Y) so it faces cleanly forward when arm extends
-    const rimGeo = this.track(new THREE.TorusGeometry(0.115, 0.022, 10, 22));
+    // Brass ferrule & pommel cap
+    const ferruleGeo = this.track(new THREE.CylinderGeometry(0.024, 0.026, 0.038, 12));
+    ferruleGeo.rotateX(Math.PI / 2);
+    const ferrule = new THREE.Mesh(ferruleGeo, this.brushedGoldMat);
+    ferrule.position.set(0, -0.02, 0.21);
+    g.add(ferrule);
+
+    const rimGeo = this.track(new THREE.TorusGeometry(0.118, 0.019, 12, 26));
     rimGeo.rotateX(Math.PI / 2);
-    const rim = new THREE.Mesh(rimGeo, goldMat);
-    rim.position.set(0, -0.03, 0.31);
+    const rim = new THREE.Mesh(rimGeo, this.brushedGoldMat);
+    rim.position.set(0, -0.02, 0.34);
+    rim.castShadow = true;
     g.add(rim);
 
-    const lensGeo = this.track(new THREE.CircleGeometry(0.108, 18));
-    lensGeo.rotateX(Math.PI / 2);
+    // Glossy convex glass lens
+    const lensMat = this.track(
+      new THREE.MeshPhysicalMaterial({
+        color: 0xdaf4ff,
+        roughness: 0.04,
+        metalness: 0.08,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.03,
+        transparent: true,
+        opacity: 0.45,
+      })
+    );
+    const lensGeo = this.track(new THREE.SphereGeometry(0.112, 18, 12));
     const lens = new THREE.Mesh(lensGeo, lensMat);
-    lens.position.set(0, -0.03, 0.31);
+    lens.scale.set(1, 0.14, 1);
+    lens.position.set(0, -0.02, 0.34);
     g.add(lens);
 
     return g;
   }
 
+  /**
+   * Detailed wooden clipboard with readable checklist sheet & brass clip for Inspecteur-Elf.
+   */
   private buildClipboard(): THREE.Group {
     const g = new THREE.Group();
-    const boardMat = this.track(
-      new THREE.MeshStandardMaterial({ color: 0x784826, roughness: 0.72 })
-    );
-    const paperMat = this.track(
-      new THREE.MeshStandardMaterial({ color: 0xfbf7ee, roughness: 0.88 })
-    );
-    const clipMat = this.track(
-      new THREE.MeshStandardMaterial({ color: 0xd8ad4e, metalness: 0.85, roughness: 0.25 })
-    );
 
-    const boardGeo = this.track(new THREE.BoxGeometry(0.20, 0.022, 0.26));
-    const board = new THREE.Mesh(boardGeo, boardMat);
-    board.position.set(0, -0.03, 0.14);
+    const boardGeo = this.track(new THREE.BoxGeometry(0.22, 0.02, 0.28));
+    const board = new THREE.Mesh(boardGeo, this.hickoryMat);
+    board.position.set(0, -0.02, 0.15);
     board.rotation.x = 0.28;
+    board.castShadow = true;
     g.add(board);
 
-    const paperGeo = this.track(new THREE.BoxGeometry(0.16, 0.008, 0.21));
+    const paperMat = this.track(
+      new THREE.MeshStandardMaterial({
+        map: this.clipboardPaperTex,
+        roughness: 0.9,
+        metalness: 0.0,
+      })
+    );
+    const paperGeo = this.track(new THREE.PlaneGeometry(0.18, 0.23));
+    paperGeo.rotateX(-Math.PI / 2);
     const paper = new THREE.Mesh(paperGeo, paperMat);
-    paper.position.set(0, -0.016, 0.14);
+    paper.position.set(0, -0.008, 0.15);
     paper.rotation.x = 0.28;
     g.add(paper);
 
-    const clipGeo = this.track(new THREE.BoxGeometry(0.08, 0.024, 0.032));
-    const clip = new THREE.Mesh(clipGeo, clipMat);
-    clip.position.set(0, -0.005, 0.25);
-    clip.rotation.x = 0.28;
-    g.add(clip);
+    const clipBase = new THREE.Mesh(
+      this.track(new THREE.BoxGeometry(0.088, 0.02, 0.032)),
+      this.brushedGoldMat
+    );
+    clipBase.position.set(0, 0.026, 0.258);
+    clipBase.rotation.x = 0.28;
+    g.add(clipBase);
+
+    const clipArch = new THREE.Mesh(
+      this.track(new THREE.TorusGeometry(0.022, 0.006, 6, 12, Math.PI)),
+      this.brushedGoldMat
+    );
+    clipArch.position.set(0, 0.038, 0.268);
+    clipArch.rotation.x = 0.28;
+    g.add(clipArch);
 
     return g;
   }
 
-  private buildRepairMallet(goldMat: THREE.Material): THREE.Group {
+  /**
+   * Turned hickory handle & beveled forged-steel/brass repair mallet for Hulp-Elf.
+   */
+  private buildRepairMallet(): THREE.Group {
     const g = new THREE.Group();
-    const woodHandleMat = this.track(
-      new THREE.MeshStandardMaterial({ color: 0x8a5429, roughness: 0.72 })
-    );
-    const woodHeadMat = this.track(
-      new THREE.MeshStandardMaterial({ color: 0x5c3114, roughness: 0.62, metalness: 0.08 })
-    );
 
-    // Handle along local +Z, head axis along local Y so the flat face strikes downward on swing!
-    const handleGeo = this.track(new THREE.CylinderGeometry(0.025, 0.028, 0.42, 10));
+    const handleProfile: THREE.Vector2[] = [
+      new THREE.Vector2(0.002, 0),
+      new THREE.Vector2(0.028, 0.02),
+      new THREE.Vector2(0.022, 0.12),
+      new THREE.Vector2(0.026, 0.28),
+      new THREE.Vector2(0.024, 0.42),
+    ];
+    const handleGeo = this.track(new THREE.LatheGeometry(handleProfile, 12));
     handleGeo.rotateX(Math.PI / 2);
-    const handle = new THREE.Mesh(handleGeo, woodHandleMat);
-    handle.position.set(0, -0.03, 0.19);
+    const handle = new THREE.Mesh(handleGeo, this.hickoryMat);
+    handle.position.set(0, -0.02, -0.02);
+    handle.castShadow = true;
     g.add(handle);
 
-    const headGeo = this.track(new THREE.CylinderGeometry(0.088, 0.088, 0.24, 14));
-    const head = new THREE.Mesh(headGeo, woodHeadMat);
-    head.position.set(0, -0.03, 0.39);
-    g.add(head);
+    // Beveled octagonal forged-steel mallet barrel (axis along Y so flat face whacks downward!)
+    const barrelGeo = this.track(new THREE.CylinderGeometry(0.086, 0.086, 0.23, 8));
+    const barrel = new THREE.Mesh(barrelGeo, this.forgedSteelMat);
+    barrel.position.set(0, -0.02, 0.39);
+    barrel.castShadow = true;
+    g.add(barrel);
 
-    const bandGeo = this.track(new THREE.TorusGeometry(0.089, 0.016, 8, 16));
-    bandGeo.rotateX(Math.PI / 2);
+    // Polished brass strike caps & reinforcing rings on both faces
+    const capGeo = this.track(new THREE.CylinderGeometry(0.074, 0.084, 0.026, 14));
+    const ringGeo = this.track(new THREE.TorusGeometry(0.087, 0.014, 8, 16));
+    ringGeo.rotateX(Math.PI / 2);
     for (const side of [-1, 1] as const) {
-      const band = new THREE.Mesh(bandGeo, goldMat);
-      band.position.set(0, -0.03 + side * 0.088, 0.39);
-      g.add(band);
+      const cap = new THREE.Mesh(capGeo, this.brushedGoldMat);
+      cap.position.set(0, -0.02 + side * 0.125, 0.39);
+      if (side < 0) cap.rotation.x = Math.PI;
+      g.add(cap);
+
+      const ring = new THREE.Mesh(ringGeo, this.brushedGoldMat);
+      ring.position.set(0, -0.02 + side * 0.088, 0.39);
+      g.add(ring);
     }
 
     return g;
+  }
+
+  /**
+   * Tiny yellow wooden carpenter pencil tucked behind Hulp-Elf's ear!
+   */
+  private buildCarpenterPencil(): THREE.Group {
+    const g = new THREE.Group();
+    const yellowMat = this.track(
+      new THREE.MeshStandardMaterial({ color: 0xe6b428, roughness: 0.45, metalness: 0.05 })
+    );
+    const woodMat = this.track(new THREE.MeshStandardMaterial({ color: 0xd9b382, roughness: 0.78 }));
+    const leadMat = this.track(new THREE.MeshStandardMaterial({ color: 0x26282e, roughness: 0.5 }));
+    const eraserMat = this.track(new THREE.MeshStandardMaterial({ color: 0xe07e86, roughness: 0.75 }));
+
+    const shaft = new THREE.Mesh(
+      this.track(new THREE.CylinderGeometry(0.011, 0.011, 0.17, 6)),
+      yellowMat
+    );
+    shaft.rotation.x = Math.PI / 2;
+    g.add(shaft);
+
+    const cone = new THREE.Mesh(
+      this.track(new THREE.ConeGeometry(0.011, 0.032, 6)),
+      woodMat
+    );
+    cone.rotation.x = Math.PI / 2;
+    cone.position.z = 0.101;
+    g.add(cone);
+
+    const tip = new THREE.Mesh(
+      this.track(new THREE.ConeGeometry(0.0045, 0.012, 6)),
+      leadMat
+    );
+    tip.rotation.x = Math.PI / 2;
+    tip.position.z = 0.118;
+    g.add(tip);
+
+    const ferrule = new THREE.Mesh(
+      this.track(new THREE.CylinderGeometry(0.0115, 0.0115, 0.018, 10)),
+      this.brushedGoldMat
+    );
+    ferrule.rotation.x = Math.PI / 2;
+    ferrule.position.z = -0.092;
+    g.add(ferrule);
+
+    const eraser = new THREE.Mesh(
+      this.track(new THREE.CylinderGeometry(0.011, 0.011, 0.018, 10)),
+      eraserMat
+    );
+    eraser.rotation.x = Math.PI / 2;
+    eraser.position.z = -0.108;
+    g.add(eraser);
+
+    return g;
+  }
+
+  // =========================================================================
+  // FACIAL EXPRESSION, BLINKING & SECONDARY HAT-BOUNCE CONTROLLERS
+  // =========================================================================
+
+  private updateFacialActing(
+    elf: ElfRig,
+    mood: FacialMood,
+    dt: number,
+    elapsed: number,
+    idx: number
+  ): void {
+    // 1. Asynchronous natural blinking (every 2.4..4.8s)
+    elf.blinkTimer += dt;
+    let blinkClose = 0;
+    if (elf.blinkTimer >= elf.blinkInterval) {
+      const bElapsed = elf.blinkTimer - elf.blinkInterval;
+      if (bElapsed < elf.blinkDuration) {
+        blinkClose = Math.sin((bElapsed / elf.blinkDuration) * Math.PI);
+      } else {
+        elf.blinkTimer = 0;
+        elf.blinkInterval = 2.4 + seededNoise(elapsed * 1.7 + idx * 13.7) * 2.4;
+      }
+    }
+
+    // 2. Mood-driven eyebrows, eyelids & animated mouth
+    let leftBrowY = 0.088;
+    let rightBrowY = 0.088;
+    let leftBrowRotZ = -0.1;
+    let rightBrowRotZ = 0.1;
+    let upperLidRest = -0.52;
+    let lowerLidSquint = 0.22;
+    let mouthOpen = 0.0;
+    let mouthWidth = 1.0;
+    let lipCurve = 1.0; // >0 smile, <0 focused/concerned
+
+    switch (mood) {
+      case 'curious': {
+        leftBrowY = 0.098;
+        rightBrowY = 0.084;
+        leftBrowRotZ = -0.22;
+        rightBrowRotZ = -0.06;
+        upperLidRest = -0.58;
+        mouthOpen = 0.12;
+        mouthWidth = 0.82;
+        break;
+      }
+      case 'confused': {
+        leftBrowY = 0.081;
+        rightBrowY = 0.084;
+        leftBrowRotZ = 0.24;
+        rightBrowRotZ = -0.22;
+        upperLidRest = -0.44;
+        lowerLidSquint = 0.12;
+        mouthOpen = 0.06;
+        mouthWidth = 0.75;
+        lipCurve = -0.5;
+        break;
+      }
+      case 'talking': {
+        // Animated expressive chatter syllables & brow lifts!
+        const talkSyllable = Math.pow(0.5 + 0.5 * Math.sin(elapsed * 18.5 + idx * 2.3), 1.5);
+        const browAccent = Math.sin(elapsed * 7.2 + idx * 1.7) * 0.008;
+        leftBrowY = 0.093 + browAccent;
+        rightBrowY = 0.091 - browAccent * 0.4;
+        leftBrowRotZ = -0.14;
+        rightBrowRotZ = 0.14;
+        upperLidRest = -0.54;
+        mouthOpen = 0.18 + talkSyllable * 0.68;
+        mouthWidth = 0.86 + (1 - talkSyllable) * 0.22;
+        break;
+      }
+      case 'eureka': {
+        // Wide-eyed amazement + sky-high eyebrows + joyful "O!" mouth!
+        leftBrowY = 0.106;
+        rightBrowY = 0.106;
+        leftBrowRotZ = -0.26;
+        rightBrowRotZ = 0.26;
+        upperLidRest = -0.66;
+        mouthOpen = 0.82;
+        mouthWidth = 0.72;
+        break;
+      }
+      case 'focused': {
+        // Determined angled workshop brows while hammering & cranking wrench
+        leftBrowY = 0.079;
+        rightBrowY = 0.079;
+        leftBrowRotZ = 0.28;
+        rightBrowRotZ = -0.28;
+        upperLidRest = -0.38;
+        lowerLidSquint = 0.06;
+        mouthOpen = 0.08;
+        mouthWidth = 0.84;
+        lipCurve = -0.3;
+        break;
+      }
+      case 'effort': {
+        // Strained heave face: squinted eyes + "O!" effort mouth!
+        leftBrowY = 0.078;
+        rightBrowY = 0.078;
+        leftBrowRotZ = 0.22;
+        rightBrowRotZ = -0.22;
+        upperLidRest = -0.32;
+        lowerLidSquint = -0.02;
+        mouthOpen = 0.62 + Math.sin(elapsed * 12 + idx) * 0.15;
+        mouthWidth = 0.74;
+        break;
+      }
+      case 'happy': {
+        // Cheerful high brows + warm squinting lower lids + big beaming grin!
+        leftBrowY = 0.102;
+        rightBrowY = 0.102;
+        leftBrowRotZ = -0.2;
+        rightBrowRotZ = 0.2;
+        upperLidRest = -0.58;
+        lowerLidSquint = -0.04;
+        mouthOpen = 0.56;
+        mouthWidth = 1.24;
+        lipCurve = 1.35;
+        break;
+      }
+      default:
+        break;
+    }
+
+    const blend = 1 - Math.exp(-16 * dt);
+    const upperLidTarget = THREE.MathUtils.lerp(upperLidRest, 0.54, blinkClose);
+    elf.leftUpperLid.rotation.x += (upperLidTarget - elf.leftUpperLid.rotation.x) * Math.min(1, dt * 32);
+    elf.rightUpperLid.rotation.x += (upperLidTarget - elf.rightUpperLid.rotation.x) * Math.min(1, dt * 32);
+    elf.leftLowerLid.rotation.x += (lowerLidSquint - elf.leftLowerLid.rotation.x) * blend;
+    elf.rightLowerLid.rotation.x += (lowerLidSquint - elf.rightLowerLid.rotation.x) * blend;
+
+    elf.leftBrowPivot.position.y += (leftBrowY - elf.leftBrowPivot.position.y) * blend;
+    elf.rightBrowPivot.position.y += (rightBrowY - elf.rightBrowPivot.position.y) * blend;
+    elf.leftBrowPivot.rotation.z += (leftBrowRotZ - elf.leftBrowPivot.rotation.z) * blend;
+    elf.rightBrowPivot.rotation.z += (rightBrowRotZ - elf.rightBrowPivot.rotation.z) * blend;
+
+    // Animated sculpted mouth morph
+    elf.mouthGroup.scale.x += (mouthWidth - elf.mouthGroup.scale.x) * blend;
+    elf.mouthUpperLip.position.y += (mouthOpen * 0.008 - elf.mouthUpperLip.position.y) * blend;
+    elf.mouthLowerLip.position.y += (-mouthOpen * 0.022 - elf.mouthLowerLip.position.y) * blend;
+    elf.mouthLowerLip.scale.y += ((lipCurve >= 0 ? 1.0 : -0.45) - elf.mouthLowerLip.scale.y) * blend;
+
+    if (mouthOpen > 0.14) {
+      elf.mouthInterior.visible = true;
+      elf.mouthInterior.scale.set(
+        0.9 + mouthOpen * 0.22,
+        0.25 + mouthOpen * 0.72,
+        0.45
+      );
+      elf.mouthInterior.position.y = -mouthOpen * 0.006;
+    } else {
+      elf.mouthInterior.visible = false;
+    }
+  }
+
+  /**
+   * Drives bouncy secondary spring inertia on each slouching elf hat tail & pom-pom
+   * responding to vertical hops and energetic head motion.
+   */
+  private updateHatSpring(elf: ElfRig, dt: number, elapsed: number, idx: number): void {
+    const worldY = elf.root.position.y;
+    const verticalVel = (worldY - elf.lastWorldY) / Math.max(dt, 0.005);
+    elf.lastWorldY = worldY;
+
+    const impulse = THREE.MathUtils.clamp(-verticalVel * 0.25, -4.5, 4.5);
+    const windSway = Math.sin(elapsed * 5.2 + idx * 1.9) * 0.06;
+    const springK = 88;
+    const dampingC = 6.8;
+    const accel = -springK * (elf.hatTipAngleZ - windSway) - dampingC * elf.hatTipVelZ + impulse;
+    elf.hatTipVelZ += accel * dt;
+    elf.hatTipAngleZ = THREE.MathUtils.clamp(elf.hatTipAngleZ + elf.hatTipVelZ * dt, -0.32, 0.32);
+
+    elf.hatTipPivot.rotation.z = elf.hatBaseRotZ + elf.hatTipAngleZ;
   }
 
   private setElfBubble(
@@ -898,7 +2887,7 @@ export class ElfRescueSquad {
       }
     }
 
-    const targetScale = kind === 'none' ? 0 : kind === 'lightbulb' ? 0.84 : 0.66;
+    const targetScale = kind === 'none' ? 0 : kind === 'lightbulb' ? 0.82 : 0.64;
     if (instant) {
       elf.bubbleScale = targetScale;
     } else {
@@ -913,7 +2902,7 @@ export class ElfRescueSquad {
       const pulse = kind === 'lightbulb' ? 1.0 + Math.sin(elapsed * 11) * 0.08 : 1.0;
       const s = elf.bubbleScale * pulse;
       elf.bubbleSprite.scale.set(s, s, 1);
-      elf.bubbleSprite.position.y = 1.94 + Math.sin(elapsed * 4.5 + idx * 1.6) * 0.06;
+      elf.bubbleSprite.position.y = 1.98 + Math.sin(elapsed * 4.5 + idx * 1.6) * 0.055;
     }
   }
 
@@ -944,6 +2933,10 @@ export class ElfRescueSquad {
     if (elf.propLeft) elf.propLeft.visible = visible;
   }
 
+  // =========================================================================
+  // PUBLIC API (EXACT SIGNATURE PRESERVED)
+  // =========================================================================
+
   public update(
     dt: number,
     elapsed: number,
@@ -955,8 +2948,6 @@ export class ElfRescueSquad {
     const safeDt = Math.min(Math.max(dt, 0.0001), 0.1);
     const stage: DerailStage = derail ? derail.stage : 'none';
 
-    // Handle smooth transition into respin_ready exit (either via derail.stage === 'respin_ready'
-    // or when derail becomes null immediately after elf_mount finishes!)
     if (stage === 'respin_ready') {
       if (this.lastStage !== 'respin_ready') {
         this.isExiting = true;
@@ -975,7 +2966,7 @@ export class ElfRescueSquad {
       stage === 'crashed'
     ) {
       if (stage === 'none' && this.isExiting) {
-        // Keep running exit animation cleanly until elves vanish behind trees
+        // Keep running graceful wave & scurry-away exit until hidden
       } else {
         this.group.visible = false;
         this.isExiting = false;
@@ -985,7 +2976,6 @@ export class ElfRescueSquad {
         return;
       }
     } else {
-      // Active elf rescue stage: elf_peek | elf_inspect | elf_repair | elf_mount
       this.isExiting = false;
       this.respinExitTimer = 0;
     }
@@ -1032,9 +3022,13 @@ export class ElfRescueSquad {
     }
   }
 
+  // =========================================================================
+  // 5-STAGE CHOREOGRAPHY (3/4 CAMERA-FRIENDLY PIXAR BLOCKING)
+  // =========================================================================
+
   /**
-   * Stage 1: Elves shyly pop out from behind the flanking Christmas trees & empty stand,
-   * peek curiously with `?` bubbles, do a tiny cartoon double-take, and step onto the stage!
+   * Stage 1: Elves shyly pop out from behind flanking trees & empty stand,
+   * peek curiously with lifted brows & `?` bubbles, double-take, and step onto stage.
    */
   private updateElfPeek(
     dt: number,
@@ -1045,28 +3039,24 @@ export class ElfRescueSquad {
     crashZ: number,
     instant: boolean
   ): void {
-    // Three distinct hiding -> peeking -> stepping-out arcs
     const spots: Array<{
       hide: [number, number];
       peek: [number, number];
       step: [number, number];
       leanSign: number;
     }> = [
-      // Chef-Elf peeks around the flanking Christmas tree on the crash side
       {
         hide: [dir * 5.35, -3.95],
         peek: [dir * 4.55, -2.95],
         step: [dir * 4.15, -1.65],
         leanSign: -dir,
       },
-      // Inspecteur-Elf peeks right around the empty central wheel stand!
       {
         hide: [-dir * 0.95, -1.25],
         peek: [-dir * 1.55, -0.35],
         step: [dir * 0.45, 0.35],
         leanSign: dir,
       },
-      // Hulp-Elf peeks around the rear-side presents & balustrade
       {
         hide: [dir * 3.15, -4.35],
         peek: [dir * 2.95, -3.25],
@@ -1080,7 +3070,6 @@ export class ElfRescueSquad {
       const sp = spots[i];
       this.setPropsVisibility(elf, true);
 
-      // Stagger each elf's pop-out slightly for lively comedy timing
       const localP = clamp01((p - i * 0.06) / (1 - i * 0.06));
       let x = sp.hide[0];
       let z = sp.hide[1];
@@ -1093,13 +3082,11 @@ export class ElfRescueSquad {
         z = THREE.MathUtils.lerp(sp.hide[1], sp.peek[1], t);
         leanZ = sp.leanSign * 0.28 * t;
       } else if (localP < 0.54) {
-        // Cute shy double-take duck back slightly
         const duck = Math.sin(((localP - 0.34) / 0.2) * Math.PI);
         x = THREE.MathUtils.lerp(sp.peek[0], sp.hide[0], duck * 0.36);
         z = THREE.MathUtils.lerp(sp.peek[1], sp.hide[1], duck * 0.36);
         leanZ = sp.leanSign * (0.28 - duck * 0.14);
       } else {
-        // Step eagerly out onto the stage toward the crashed wheel
         const t = easeInOutQuad((localP - 0.54) / 0.46);
         x = THREE.MathUtils.lerp(sp.peek[0], sp.step[0], t);
         z = THREE.MathUtils.lerp(sp.peek[1], sp.step[1], t);
@@ -1118,23 +3105,26 @@ export class ElfRescueSquad {
       elf.bodyPivot.rotation.set(walkAmp * 0.12, 0, leanZ);
       elf.leftLegPivot.rotation.x = stride * 0.65;
       elf.rightLegPivot.rotation.x = -stride * 0.65;
+      elf.leftKneePivot.rotation.x = Math.max(0, -stride) * 0.55;
+      elf.rightKneePivot.rotation.x = Math.max(0, stride) * 0.55;
       elf.leftArmPivot.rotation.set(-0.2 - stride * 0.45, 0, 0.25);
       elf.rightArmPivot.rotation.set(-0.35 + stride * 0.45, 0, -0.25);
+      elf.leftElbowPivot.rotation.x = -0.35;
+      elf.rightElbowPivot.rotation.x = -0.45;
       elf.headPivot.rotation.set(0.08, Math.sin(elapsed * 3.8 + i) * 0.22, -leanZ * 0.5);
-      elf.hatTipPivot.rotation.z =
-        (elf.role === 'inspector' ? 0.42 : -0.42) + Math.sin(elapsed * 7 + i) * 0.14;
 
-      const showQuestion = localP > 0.18;
-      this.setElfBubble(elf, showQuestion ? 'question' : 'none', dt, elapsed, i, instant);
+      this.updateFacialActing(elf, 'curious', dt, elapsed, i);
+      this.updateHatSpring(elf, dt, elapsed, i);
+      this.setElfBubble(elf, localP > 0.18 ? 'question' : 'none', dt, elapsed, i, instant);
     }
   }
 
   /**
    * Stage 2:
    * - 0.00..0.35: Bouncy elf scurry straight to the crashed wheel
-   * - 0.35..0.62: Inspecting hub/rim with wrench & magnifying glass (`?` bubbles)
-   * - 0.62..1.00: Animated huddle discussion facing each other (`...` bubbles) ->
-   *               Chef-Elf eureka lightbulb pop at 0.84!
+   * - 0.35..0.62: Inspecting hub/rim with wrench & magnifying glass (3/4 hero angles!)
+   * - 0.62..1.00: Open-front theatrical horseshoe huddle talking animatedly ->
+   *               Chef-Elf facing 3/4 toward camera for the `💡` eureka lightbulb at 0.84!
    */
   private updateElfInspect(
     dt: number,
@@ -1151,24 +3141,28 @@ export class ElfRescueSquad {
       [dir * 2.85, -1.85],
     ];
 
+    // Flattering 3/4 camera-visible stations with >= 0.30m clearance from the tilted wheel rim
     const inspectSpots: Array<[number, number]> = [
-      // Chef-Elf in front-inner side clear of tilted wheel overhang
-      [crashX - dir * 1.15, crashZ + 1.52],
-      // Inspecteur-Elf in front peering through magnifying glass
-      [crashX + dir * 0.08, crashZ + 1.52],
-      // Hulp-Elf on inner front flank clear of overhanging inner rim
-      [crashX - dir * 2.15, crashZ + 1.18],
+      // Chef-Elf on inner-front side angled 3/4 toward wheel & camera
+      [crashX - dir * 1.42, crashZ + 1.72],
+      // Inspecteur-Elf front-center peering through magnifying glass
+      [crashX - dir * 0.22, crashZ + 1.78],
+      // Hulp-Elf on inner flank looking back & forth between empty stand and crashed wheel
+      [crashX - dir * 2.56, crashZ + 2.06],
     ];
 
-    // Huddle triangle center cleanly on the camera-facing side, clear of tilted rim overhang
-    const huddleCx = crashX - dir * 1.55;
-    const huddleCz = crashZ + 1.56;
-    const huddleRadius = 0.62;
-    const huddleAngles = [-Math.PI * 0.25, Math.PI * 0.42, Math.PI * 1.08];
-    const huddleSpots: Array<[number, number]> = huddleAngles.map((a) => [
-      huddleCx + Math.cos(a) * huddleRadius,
-      huddleCz + Math.sin(a) * huddleRadius,
-    ]);
+    // Open-front horseshoe huddle arranged perpendicular to the 3/4 camera ray so all 3 faces
+    // and Chef-Elf's goggles + lightbulb eureka stay 100% unobstructed!
+    const huddleCx = crashX - dir * 1.38;
+    const huddleCz = crashZ + 2.02;
+    const huddleSpots: Array<[number, number]> = [
+      // Chef-Elf at center-back of horseshoe facing 3/4 toward camera & teammates!
+      [huddleCx, huddleCz - 0.32],
+      // Inspecteur-Elf on camera-left wing angled 3/4 inward
+      [huddleCx - dir * 0.84, huddleCz + 0.16],
+      // Hulp-Elf shifted sideways along the horseshoe opening (out of Chef-Elf's camera ray!)
+      [huddleCx + dir * 0.96, huddleCz - 0.14],
+    ];
 
     for (let i = 0; i < this.elves.length; i++) {
       const elf = this.elves[i];
@@ -1179,9 +3173,9 @@ export class ElfRescueSquad {
       let rotY = this.angleToward(x, z, crashX, crashZ);
       let hop = 0;
       let bubble: BubbleKind = 'none';
+      let mood: FacialMood = 'curious';
 
       if (p < 0.35) {
-        // Energetic bouncy elf-scurry up to the crashed wheel
         const t = easeInOutQuad(p / 0.35);
         x = THREE.MathUtils.lerp(startSpots[i][0], inspectSpots[i][0], t);
         z = THREE.MathUtils.lerp(startSpots[i][1], inspectSpots[i][1], t);
@@ -1190,115 +3184,140 @@ export class ElfRescueSquad {
         const stride = Math.sin(elapsed * 18 + i * 2.1);
         hop = Math.abs(stride) * 0.14;
         elf.bodyPivot.position.y = 0;
-        elf.bodyPivot.rotation.set(0.22, 0, Math.sin(elapsed * 9 + i) * 0.09);
+        elf.bodyPivot.rotation.set(0.2, 0, Math.sin(elapsed * 9 + i) * 0.08);
         elf.leftLegPivot.rotation.x = stride * 0.85;
         elf.rightLegPivot.rotation.x = -stride * 0.85;
-        elf.leftArmPivot.rotation.set(-stride * 0.75, 0, 0.24);
-        elf.rightArmPivot.rotation.set(stride * 0.75 - 0.35, 0, -0.24);
-        elf.headPivot.rotation.set(-0.08, 0, 0);
+        elf.leftKneePivot.rotation.x = Math.max(0, -stride) * 0.65;
+        elf.rightKneePivot.rotation.x = Math.max(0, stride) * 0.65;
+        elf.leftArmPivot.rotation.set(-stride * 0.72, 0, 0.24);
+        elf.rightArmPivot.rotation.set(stride * 0.72 - 0.35, 0, -0.24);
+        elf.leftElbowPivot.rotation.x = -0.5;
+        elf.rightElbowPivot.rotation.x = -0.5;
+        elf.headPivot.rotation.set(-0.06, 0, 0);
         bubble = 'question';
+        mood = 'curious';
       } else if (p < 0.62) {
-        // Inspecting the crashed wheel closely
         const sub = (p - 0.35) / 0.27;
+        // Cheat orientations gently toward camera side (+Z / -dir) so sculpted faces read crisply!
         if (elf.role === 'inspector') {
-          // Inspector arcs gently along the front rim holding magnifying glass forward
-          const arcShift = Math.sin(sub * Math.PI) * 0.45 * dir;
+          const arcShift = Math.sin(sub * Math.PI) * 0.32 * dir;
           x = inspectSpots[i][0] + arcShift;
-          z = inspectSpots[i][1] + Math.cos(sub * Math.PI * 2) * 0.12;
-          rotY = this.angleToward(x, z, crashX, crashZ);
-          elf.bodyPivot.rotation.set(0.32, 0, 0);
-          elf.rightArmPivot.rotation.set(-1.35 + Math.sin(elapsed * 5) * 0.14, -0.2, -0.15);
-          elf.leftArmPivot.rotation.set(-0.75, 0.2, 0.2);
-          elf.headPivot.rotation.set(-0.14, Math.sin(elapsed * 4.5) * 0.24, 0.15);
+          z = inspectSpots[i][1] + Math.cos(sub * Math.PI * 2) * 0.1;
+          rotY = this.angleToward(x, z, crashX - dir * 0.6, crashZ + 0.55);
+          elf.bodyPivot.rotation.set(0.24, 0, 0);
+          elf.rightArmPivot.rotation.set(-1.12 + Math.sin(elapsed * 5) * 0.12, -0.2, -0.15);
+          elf.rightElbowPivot.rotation.x = -0.52;
+          elf.leftArmPivot.rotation.set(-0.62, 0.22, 0.24);
+          elf.leftElbowPivot.rotation.x = -0.68;
+          elf.headPivot.rotation.set(-0.1, Math.sin(elapsed * 4.5) * 0.24, 0.14);
+          mood = 'curious';
         } else if (elf.role === 'chef') {
-          // Chef leans over hub tilting head puzzled
-          rotY = this.angleToward(x, z, crashX, crashZ);
-          elf.bodyPivot.rotation.set(0.28, 0, Math.sin(elapsed * 3.2) * 0.08);
-          elf.rightArmPivot.rotation.set(-0.95 + Math.sin(elapsed * 4.2) * 0.18, 0, -0.22);
-          elf.leftArmPivot.rotation.set(-0.45, 0, 0.42);
-          elf.headPivot.rotation.set(-0.12, Math.sin(elapsed * 3.6) * 0.25, Math.sin(elapsed * 3.2) * 0.24);
+          rotY = this.angleToward(x, z, crashX, crashZ + 0.85);
+          elf.bodyPivot.rotation.set(0.22, 0, Math.sin(elapsed * 3.2) * 0.08);
+          elf.rightArmPivot.rotation.set(-0.82 + Math.sin(elapsed * 4.2) * 0.16, 0, -0.22);
+          elf.rightElbowPivot.rotation.x = -0.58;
+          elf.leftArmPivot.rotation.set(-0.55, 0.15, 0.38);
+          elf.leftElbowPivot.rotation.x = -0.75;
+          elf.headPivot.rotation.set(-0.08, Math.sin(elapsed * 3.6) * 0.26, Math.sin(elapsed * 3.2) * 0.22);
+          mood = 'confused';
         } else {
-          // Helper looks back and forth between empty stand and crashed wheel scratching head
           const lookAtStand = Math.sin(sub * Math.PI * 3.0) > 0;
           rotY = lookAtStand
-            ? this.angleToward(x, z, WHEEL_CENTER.x, WHEEL_CENTER.z)
-            : this.angleToward(x, z, crashX, crashZ);
+            ? this.angleToward(x, z, WHEEL_CENTER.x, WHEEL_CENTER.z + 2.5)
+            : this.angleToward(x, z, crashX, crashZ + 0.8);
           elf.bodyPivot.rotation.set(0.08, 0, 0);
-          elf.leftArmPivot.rotation.set(-2.25 + Math.sin(elapsed * 10) * 0.16, 0, 0.35);
-          elf.rightArmPivot.rotation.set(-0.35, 0, -0.22);
-          elf.headPivot.rotation.set(-0.08, Math.sin(elapsed * 5.2) * 0.35, 0.12);
+          elf.leftArmPivot.rotation.set(-1.65 + Math.sin(elapsed * 10) * 0.12, 0, 0.35);
+          elf.leftElbowPivot.rotation.x = -1.15;
+          elf.rightArmPivot.rotation.set(-0.32, 0, -0.22);
+          elf.rightElbowPivot.rotation.x = -0.35;
+          elf.headPivot.rotation.set(-0.06, Math.sin(elapsed * 5.2) * 0.34, 0.12);
+          mood = 'confused';
         }
         elf.leftLegPivot.rotation.x = 0;
         elf.rightLegPivot.rotation.x = 0;
+        elf.leftKneePivot.rotation.x = 0;
+        elf.rightKneePivot.rotation.x = 0;
         elf.bodyPivot.position.y = 0;
         bubble = 'question';
       } else {
-        // 0.62..1.00: Overleggen / Huddle discussion -> Eureka Lightbulb at 0.84!
         const gatherT = easeInOutQuad(clamp01((p - 0.62) / 0.12));
         x = THREE.MathUtils.lerp(inspectSpots[i][0], huddleSpots[i][0], gatherT);
         z = THREE.MathUtils.lerp(inspectSpots[i][1], huddleSpots[i][1], gatherT);
 
         const isEureka = p >= 0.84;
         if (!isEureka) {
-          // Facing each other in the huddle, animated gesturing & chatting
-          rotY = this.angleToward(x, z, huddleCx, huddleCz);
+          // Open-front horseshoe huddle: Chef faces +Z/+dir toward camera & teammates!
+          rotY =
+            i === 0
+              ? this.angleToward(x, z, huddleCx + dir * 0.35, huddleCz + 0.95)
+              : this.angleToward(x, z, huddleSpots[0][0], huddleSpots[0][1] + 0.35);
           const talkPhase = elapsed * 12 + i * 2.2;
-          const nod = Math.sin(talkPhase) * 0.18;
+          const nod = Math.sin(talkPhase) * 0.16;
           const gesture = Math.sin(elapsed * 9.5 + i * 1.8);
-          hop = gatherT < 0.99 ? Math.abs(Math.sin(elapsed * 16 + i)) * 0.08 : Math.abs(Math.sin(talkPhase * 0.5)) * 0.04;
+          hop = gatherT < 0.99 ? Math.abs(Math.sin(elapsed * 16 + i)) * 0.08 : Math.abs(Math.sin(talkPhase * 0.5)) * 0.035;
 
           elf.bodyPivot.position.y = 0;
-          elf.bodyPivot.rotation.set(0.16, 0, Math.sin(elapsed * 6 + i) * 0.06);
+          elf.bodyPivot.rotation.set(0.14, 0, Math.sin(elapsed * 6 + i) * 0.05);
           elf.leftLegPivot.rotation.x = gatherT < 0.99 ? gesture * 0.5 : 0;
           elf.rightLegPivot.rotation.x = gatherT < 0.99 ? -gesture * 0.5 : 0;
-          elf.leftArmPivot.rotation.set(-1.1 + gesture * 0.42, 0.25, 0.35);
-          elf.rightArmPivot.rotation.set(-1.15 - gesture * 0.42, -0.25, -0.35);
+          elf.leftKneePivot.rotation.x = gatherT < 0.99 ? Math.max(0, -gesture) * 0.45 : 0;
+          elf.rightKneePivot.rotation.x = gatherT < 0.99 ? Math.max(0, gesture) * 0.45 : 0;
+          elf.leftArmPivot.rotation.set(-0.85 + gesture * 0.38, 0.25, 0.35);
+          elf.rightArmPivot.rotation.set(-0.9 - gesture * 0.38, -0.25, -0.35);
+          elf.leftElbowPivot.rotation.x = -0.68 - gesture * 0.22;
+          elf.rightElbowPivot.rotation.x = -0.68 + gesture * 0.22;
           elf.headPivot.rotation.set(nod, Math.sin(elapsed * 5 + i) * 0.22, Math.cos(elapsed * 4.5 + i) * 0.1);
           bubble = i === 0 || i === 1 ? 'chatter' : 'none';
+          mood = 'talking';
         } else {
-          // EUREKA! Chef-Elf gets bright glowing lightbulb & points at wheel while others cheer-nod!
+          // EUREKA at 0.84! Chef-Elf faces 3/4 toward camera with raised wrench & glowing lightbulb!
           const eurekaT = clamp01((p - 0.84) / 0.16);
           if (elf.role === 'chef') {
-            rotY = this.angleToward(x, z, crashX, crashZ);
+            rotY = this.angleToward(x, z, huddleCx + dir * 0.85, huddleCz + 1.65);
             hop = Math.sin(clamp01(eurekaT * 2.2) * Math.PI) * 0.28;
             elf.bodyPivot.position.y = 0;
             elf.bodyPivot.rotation.set(-0.08, 0, 0);
-            elf.rightArmPivot.rotation.set(-2.65, 0, -0.28);
-            elf.leftArmPivot.rotation.set(-1.45, 0, 0.45);
-            elf.headPivot.rotation.set(-0.12, 0, 0);
+            elf.rightArmPivot.rotation.set(-2.55, 0, -0.28);
+            elf.rightElbowPivot.rotation.x = -0.18;
+            elf.leftArmPivot.rotation.set(-1.35, 0, 0.45);
+            elf.leftElbowPivot.rotation.x = -0.45;
+            elf.headPivot.rotation.set(-0.1, 0, 0);
             bubble = 'lightbulb';
+            mood = 'eureka';
           } else {
-            // Inspector & Helper look enthusiastically at Chef-Elf then nod toward wheel
             rotY =
               eurekaT < 0.55
                 ? this.angleToward(x, z, huddleSpots[0][0], huddleSpots[0][1])
-                : this.angleToward(x, z, crashX, crashZ);
+                : this.angleToward(x, z, crashX, crashZ + 0.6);
             hop = Math.abs(Math.sin(elapsed * 11 + i)) * 0.12;
             elf.bodyPivot.position.y = 0;
             elf.bodyPivot.rotation.set(0.04, 0, 0);
-            elf.leftArmPivot.rotation.set(-2.15 + Math.sin(elapsed * 12) * 0.25, 0, 0.42);
-            elf.rightArmPivot.rotation.set(-2.15 - Math.sin(elapsed * 12) * 0.25, 0, -0.42);
-            elf.headPivot.rotation.set(Math.sin(elapsed * 14) * 0.2, 0, 0);
+            elf.leftArmPivot.rotation.set(-2.05 + Math.sin(elapsed * 12) * 0.22, 0, 0.42);
+            elf.rightArmPivot.rotation.set(-2.05 - Math.sin(elapsed * 12) * 0.22, 0, -0.42);
+            elf.leftElbowPivot.rotation.x = -0.3;
+            elf.rightElbowPivot.rotation.x = -0.3;
+            elf.headPivot.rotation.set(Math.sin(elapsed * 14) * 0.18, 0, 0);
             bubble = 'none';
+            mood = 'happy';
           }
           elf.leftLegPivot.rotation.x = 0;
           elf.rightLegPivot.rotation.x = 0;
+          elf.leftKneePivot.rotation.x = 0;
+          elf.rightKneePivot.rotation.x = 0;
         }
       }
 
       const floorY = getStageFloorY(x, z);
       this.applyPose(elf, x, floorY + hop, z, rotY, instant, dt);
-      elf.hatTipPivot.rotation.z =
-        (elf.role === 'inspector' ? 0.42 : -0.42) + Math.sin(elapsed * 9 + i) * 0.16;
+      this.updateFacialActing(elf, mood, dt, elapsed, i);
+      this.updateHatSpring(elf, dt, elapsed, i);
       this.setElfBubble(elf, bubble, dt, elapsed, i, instant);
     }
   }
 
   /**
-   * Stage 3: Elves actively repair the crashed wheel!
-   * - Hulp-Elf swings the wooden-and-brass mallet in 4 crisp whacks synced to 0.16, 0.40, 0.64, 0.88!
-   * - Chef-Elf cranks the giant golden wrench energetically on the hub!
-   * - Inspecteur-Elf inspects clipboard and nods/cheers!
+   * Stage 3: Elves actively repair the crashed wheel with open 3/4 angles so
+   * faces, tools, clipboard, and 4 synchronized mallet whacks (0.16, 0.40, 0.64, 0.88) shine!
    */
   private updateElfRepair(
     dt: number,
@@ -1310,35 +3329,36 @@ export class ElfRescueSquad {
     instant: boolean
   ): void {
     const repairSpots: Array<[number, number]> = [
-      // Chef-Elf cranking wrench clearly in front of hub
-      [crashX - dir * 1.05, crashZ + 1.48],
-      // Inspecteur-Elf supervising with clipboard clear of overhanging inner rim
-      [crashX - dir * 2.15, crashZ + 1.25],
-      // Hulp-Elf swinging mallet clearly in front of outer rim
-      [crashX + dir * 0.22, crashZ + 1.42],
+      // Chef-Elf on inner-front side cranking forged wrench toward hub (3/4 profile to camera!)
+      [crashX - dir * 1.38, crashZ + 1.66],
+      // Inspecteur-Elf flanking inner-front with readable clipboard & magnifying glass
+      [crashX - dir * 2.54, crashZ + 2.12],
+      // Hulp-Elf right beside front rim swinging forged mallet cleanly in 3/4 silhouette
+      [crashX - dir * 0.28, crashZ + 1.72],
     ];
 
-    // Compute exact mallet swing curve synchronized to choreographer hits at 0.16, 0.40, 0.64, 0.88
+    // Exact mallet swing curve synchronized to choreographer hits at 0.16, 0.40, 0.64, 0.88
     const hitTimes = [0.16, 0.4, 0.64, 0.88];
-    let hammerArmX = -1.2;
+    let hammerArmX = -1.1;
+    let hammerElbowX = -0.55;
     let hammerBodyPitch = 0.1;
     let hammerHop = 0;
     for (const ht of hitTimes) {
       const dist = p - ht;
       if (dist >= -0.14 && dist <= 0.1) {
         if (dist < 0) {
-          // Wind-up high overhead before strike
-          const w = 1 + dist / 0.14; // 0 -> 1 right before impact
+          const w = 1 + dist / 0.14;
           const wind = Math.sin(w * Math.PI * 0.85);
-          hammerArmX = -1.2 - wind * 1.65;
+          hammerArmX = -1.1 - wind * 1.65;
+          hammerElbowX = -0.55 - wind * 0.45;
           hammerBodyPitch = -0.12 * wind;
           hammerHop = wind * 0.08;
         } else {
-          // Snappy downward WHACK impact + crisp bounce
           const strike = clamp01(dist / 0.045);
           const rebound = clamp01((dist - 0.045) / 0.055);
-          hammerArmX = THREE.MathUtils.lerp(-2.55, -0.35, strike) - rebound * 0.65;
-          hammerBodyPitch = THREE.MathUtils.lerp(0.0, 0.34, strike) - rebound * 0.18;
+          hammerArmX = THREE.MathUtils.lerp(-2.5, -0.35, strike) - rebound * 0.6;
+          hammerElbowX = THREE.MathUtils.lerp(-0.9, -0.15, strike) - rebound * 0.3;
+          hammerBodyPitch = THREE.MathUtils.lerp(0.0, 0.32, strike) - rebound * 0.16;
         }
         break;
       }
@@ -1350,53 +3370,69 @@ export class ElfRescueSquad {
 
       const x = repairSpots[i][0];
       const z = repairSpots[i][1];
-      const rotY = this.angleToward(x, z, crashX, crashZ);
+      // Cheat stance slightly open toward camera side (+Z / +dir) while aiming tools cleanly at wheel
+      const rotY =
+        elf.role === 'inspector'
+          ? this.angleToward(x, z, crashX - dir * 0.4, crashZ + 1.35)
+          : elf.role === 'helper'
+            ? this.angleToward(x, z, crashX + dir * 0.85, crashZ + 1.15)
+            : this.angleToward(x, z, crashX, crashZ + 0.72);
       const floorY = getStageFloorY(x, z);
       let hop = 0;
       let bubble: BubbleKind = 'none';
+      let mood: FacialMood = 'focused';
 
       if (elf.role === 'chef') {
-        // Energetic wrench ratcheting motion back and forth
         const crank = Math.sin(elapsed * 15);
         elf.bodyPivot.position.y = 0;
-        elf.bodyPivot.rotation.set(0.24 + crank * 0.08, 0, crank * 0.12);
-        elf.rightArmPivot.rotation.set(-1.35 + crank * 0.62, -0.25, -0.25);
-        elf.leftArmPivot.rotation.set(-1.15 - crank * 0.35, 0.25, 0.35);
+        elf.bodyPivot.rotation.set(0.22 + crank * 0.07, 0, crank * 0.1);
+        elf.rightArmPivot.rotation.set(-1.15 + crank * 0.58, -0.22, -0.22);
+        elf.rightElbowPivot.rotation.x = -0.45 + crank * 0.18;
+        elf.leftArmPivot.rotation.set(-0.98 - crank * 0.3, 0.22, 0.32);
+        elf.leftElbowPivot.rotation.x = -0.58;
         elf.headPivot.rotation.set(-0.06, crank * 0.1, crank * 0.08);
         bubble = 'repair';
+        mood = 'focused';
       } else if (elf.role === 'helper') {
         hop = hammerHop;
         elf.bodyPivot.position.y = 0;
         elf.bodyPivot.rotation.set(hammerBodyPitch, 0, 0);
         elf.rightArmPivot.rotation.set(hammerArmX, 0, -0.15);
-        elf.leftArmPivot.rotation.set(-0.65, 0, 0.45);
-        elf.headPivot.rotation.set(hammerBodyPitch * 0.4, 0, 0);
+        elf.rightElbowPivot.rotation.x = hammerElbowX;
+        elf.leftArmPivot.rotation.set(-0.62, 0, 0.45);
+        elf.leftElbowPivot.rotation.x = -0.55;
+        elf.headPivot.rotation.set(hammerBodyPitch * 0.35, 0, 0);
         bubble = 'none';
+        mood = 'focused';
       } else {
-        // Inspector nodding enthusiastically and ticking off the clipboard
         const checkOsc = Math.sin(elapsed * 9);
-        hop = Math.max(0, Math.sin(elapsed * 7.5)) * 0.05;
+        hop = Math.max(0, Math.sin(elapsed * 7.5)) * 0.045;
         elf.bodyPivot.position.y = 0;
-        elf.bodyPivot.rotation.set(0.1, 0, 0);
-        elf.leftArmPivot.rotation.set(-1.1, 0.35, 0.22);
-        elf.rightArmPivot.rotation.set(-1.05 + checkOsc * 0.28, -0.2, -0.15);
-        elf.headPivot.rotation.set(Math.sin(elapsed * 10) * 0.18, 0.12, 0);
+        elf.bodyPivot.rotation.set(0.08, 0, 0);
+        elf.leftArmPivot.rotation.set(-0.82, 0.32, 0.22);
+        elf.leftElbowPivot.rotation.x = -0.68;
+        elf.rightArmPivot.rotation.set(-0.88 + checkOsc * 0.25, -0.22, -0.15);
+        elf.rightElbowPivot.rotation.x = -0.55;
+        elf.headPivot.rotation.set(Math.sin(elapsed * 10) * 0.16, 0.14, 0);
         bubble = p > 0.55 ? 'repair' : 'none';
+        mood = 'talking';
       }
 
       elf.leftLegPivot.rotation.x = 0;
       elf.rightLegPivot.rotation.x = 0;
+      elf.leftKneePivot.rotation.x = 0;
+      elf.rightKneePivot.rotation.x = 0;
+
       this.applyPose(elf, x, floorY + hop, z, rotY, instant, dt);
-      elf.hatTipPivot.rotation.z =
-        (elf.role === 'inspector' ? 0.42 : -0.42) + Math.sin(elapsed * 12 + i) * 0.18;
+      this.updateFacialActing(elf, mood, dt, elapsed, i);
+      this.updateHatSpring(elf, dt, elapsed, i);
       this.setElfBubble(elf, bubble, dt, elapsed, i, instant);
     }
   }
 
   /**
-   * Stage 4: Elves brace beneath the fallen wheel, heave it upright, march in tight
-   * formation carrying it back to the empty stand, push it onto the axle (`KLIK!`),
-   * and leap in a joyous victory cheer!
+   * Stage 4: Brace knees -> heave wheel upright -> synchronized waddle-march ->
+   * push locked onto stand (`KLIK!`) -> joyful victory leap!
    */
   private updateElfMount(
     dt: number,
@@ -1406,7 +3442,7 @@ export class ElfRescueSquad {
     wheelHubWorldPos: THREE.Vector3,
     instant: boolean
   ): void {
-    const formationOffsetsX = [0.0, -1.04, 1.04]; // Chef center, Inspector left, Helper right
+    const formationOffsetsX = [0.0, -1.04, 1.04];
     const formationOffsetsZ = [0.54, 0.38, 0.38];
 
     const cheerSpots: Array<[number, number]> = [
@@ -1417,9 +3453,9 @@ export class ElfRescueSquad {
 
     for (let i = 0; i < this.elves.length; i++) {
       const elf = this.elves[i];
+      let mood: FacialMood = 'effort';
 
       if (p < 0.22) {
-        // 0.00..0.22: Brace knees deep & HEAVE wheel upright!
         this.setPropsVisibility(elf, false);
         const t = p / 0.22;
         const crouch = Math.sin(clamp01(t / 0.55) * Math.PI);
@@ -1428,44 +3464,49 @@ export class ElfRescueSquad {
         const x = wheelHubWorldPos.x + formationOffsetsX[i];
         const z = wheelHubWorldPos.z + formationOffsetsZ[i];
         const floorY = getStageFloorY(x, z);
-        const rotY = Math.PI; // Facing wheel (-Z) while gripping & heaving
+        const rotY = Math.PI;
 
         this.applyPose(elf, x, floorY, z, rotY, instant, dt);
-        elf.bodyPivot.position.y = -crouch * 0.16;
-        elf.bodyPivot.rotation.set(0.28 * (1 - lift) - 0.12 * lift, 0, 0);
-        elf.leftLegPivot.rotation.x = -crouch * 0.45;
-        elf.rightLegPivot.rotation.x = -crouch * 0.45;
-        // Arms sweep from grabbing low rim up to supporting overhead
-        const armLift = THREE.MathUtils.lerp(-1.1, -2.75, lift);
+        elf.bodyPivot.position.y = -crouch * 0.14;
+        elf.bodyPivot.rotation.set(0.26 * (1 - lift) - 0.12 * lift, 0, 0);
+        elf.leftLegPivot.rotation.x = -crouch * 0.52;
+        elf.rightLegPivot.rotation.x = -crouch * 0.52;
+        elf.leftKneePivot.rotation.x = crouch * 0.95;
+        elf.rightKneePivot.rotation.x = crouch * 0.95;
+        const armLift = THREE.MathUtils.lerp(-1.05, -2.72, lift);
         elf.leftArmPivot.rotation.set(armLift, 0, 0.22);
         elf.rightArmPivot.rotation.set(armLift, 0, -0.22);
-        elf.headPivot.rotation.set(-0.32 * lift, 0, 0);
+        elf.leftElbowPivot.rotation.x = -0.35 * (1 - lift);
+        elf.rightElbowPivot.rotation.x = -0.35 * (1 - lift);
+        elf.headPivot.rotation.set(-0.28 * lift, 0, 0);
         this.setElfBubble(elf, 'none', dt, elapsed, i);
+        mood = 'effort';
       } else if (p < 0.84) {
-        // 0.22..0.84: Synchronized waddle-march carrying the upright wheel back to stand!
         this.setPropsVisibility(elf, false);
         const marchP = (p - 0.22) / 0.62;
         const x = wheelHubWorldPos.x + formationOffsetsX[i];
         const z = wheelHubWorldPos.z + formationOffsetsZ[i];
         const floorY = getStageFloorY(x, z);
 
-        // Face slightly toward travel direction (-dir) while keeping front-visible
-        const travelAngle = Math.atan2(-dir * 0.85, -0.35);
+        const travelAngle = Math.atan2(-dir * 0.85, -0.25);
         const stepWave = Math.sin(marchP * Math.PI * 12 + i * 0.55);
-        const waddleHop = Math.abs(stepWave) * 0.10;
+        const waddleHop = Math.abs(stepWave) * 0.1;
 
         this.applyPose(elf, x, floorY + waddleHop, z, travelAngle, instant, dt);
         elf.bodyPivot.position.y = 0;
-        elf.bodyPivot.rotation.set(-0.08, 0, stepWave * 0.11);
+        elf.bodyPivot.rotation.set(-0.08, 0, stepWave * 0.1);
         elf.leftLegPivot.rotation.x = stepWave * 0.72;
         elf.rightLegPivot.rotation.x = -stepWave * 0.72;
-        // Both arms stretched straight overhead supporting the rim!
+        elf.leftKneePivot.rotation.x = Math.max(0, -stepWave) * 0.55;
+        elf.rightKneePivot.rotation.x = Math.max(0, stepWave) * 0.55;
         elf.leftArmPivot.rotation.set(-2.85, 0, 0.25);
         elf.rightArmPivot.rotation.set(-2.85, 0, -0.25);
-        elf.headPivot.rotation.set(-0.22, 0, -stepWave * 0.08);
+        elf.leftElbowPivot.rotation.x = -0.12;
+        elf.rightElbowPivot.rotation.x = -0.12;
+        elf.headPivot.rotation.set(-0.2, 0, -stepWave * 0.08);
         this.setElfBubble(elf, 'none', dt, elapsed, i);
+        mood = 'effort';
       } else if (p < 0.94) {
-        // 0.84..0.94: Final push straight onto the axle!
         this.setPropsVisibility(elf, false);
         const pushT = (p - 0.84) / 0.1;
         const x = wheelHubWorldPos.x + formationOffsetsX[i];
@@ -1474,15 +3515,19 @@ export class ElfRescueSquad {
 
         this.applyPose(elf, x, floorY, z, Math.PI, instant, dt);
         elf.bodyPivot.position.y = 0;
-        elf.bodyPivot.rotation.set(0.24 * pushT, 0, 0);
+        elf.bodyPivot.rotation.set(0.22 * pushT, 0, 0);
         elf.leftLegPivot.rotation.x = -0.25;
         elf.rightLegPivot.rotation.x = 0.25;
-        elf.leftArmPivot.rotation.set(-2.45 + pushT * 0.4, 0, 0.22);
-        elf.rightArmPivot.rotation.set(-2.45 + pushT * 0.4, 0, -0.22);
-        elf.headPivot.rotation.set(-0.28, 0, 0);
+        elf.leftKneePivot.rotation.x = 0.3;
+        elf.rightKneePivot.rotation.x = 0.1;
+        elf.leftArmPivot.rotation.set(-2.4 + pushT * 0.4, 0, 0.22);
+        elf.rightArmPivot.rotation.set(-2.4 + pushT * 0.4, 0, -0.22);
+        elf.leftElbowPivot.rotation.x = -0.15;
+        elf.rightElbowPivot.rotation.x = -0.15;
+        elf.headPivot.rotation.set(-0.24, 0, 0);
         this.setElfBubble(elf, 'none', dt, elapsed, i);
+        mood = 'effort';
       } else {
-        // 0.94..1.00: KLIK! Wheel locked -> joyful cheer-leap waving at camera!
         this.setPropsVisibility(elf, true);
         const cheerT = clamp01((p - 0.94) / 0.06);
         const x = THREE.MathUtils.lerp(
@@ -1501,22 +3546,27 @@ export class ElfRescueSquad {
         this.applyPose(elf, x, floorY + jump, z, 0, instant, dt);
         elf.bodyPivot.position.y = 0;
         elf.bodyPivot.rotation.set(-0.08, 0, Math.sin(elapsed * 10 + i) * 0.08);
-        elf.leftLegPivot.rotation.x = -jump * 1.2;
-        elf.rightLegPivot.rotation.x = -jump * 1.2;
-        elf.leftArmPivot.rotation.set(-2.65, 0, 0.45 + Math.sin(elapsed * 16 + i) * 0.25);
-        elf.rightArmPivot.rotation.set(-2.65, 0, -0.45 - Math.sin(elapsed * 16 + i) * 0.25);
+        elf.leftLegPivot.rotation.x = -jump * 1.1;
+        elf.rightLegPivot.rotation.x = -jump * 1.1;
+        elf.leftKneePivot.rotation.x = jump * 1.4;
+        elf.rightKneePivot.rotation.x = jump * 1.4;
+        elf.leftArmPivot.rotation.set(-2.55, 0, 0.45 + Math.sin(elapsed * 16 + i) * 0.24);
+        elf.rightArmPivot.rotation.set(-2.55, 0, -0.45 - Math.sin(elapsed * 16 + i) * 0.24);
+        elf.leftElbowPivot.rotation.x = -0.22;
+        elf.rightElbowPivot.rotation.x = -0.22;
         elf.headPivot.rotation.set(-0.1, 0, 0);
         this.setElfBubble(elf, 'check', dt, elapsed, i, instant);
+        mood = 'happy';
       }
 
-      elf.hatTipPivot.rotation.z =
-        (elf.role === 'inspector' ? 0.42 : -0.42) + Math.sin(elapsed * 11 + i) * 0.16;
+      this.updateFacialActing(elf, mood, dt, elapsed, i);
+      this.updateHatSpring(elf, dt, elapsed, i);
     }
   }
 
   /**
-   * During `'respin_ready'`: Elves do one final proud cheerful wave flanking the
-   * repaired wheel for ~1.15s, then happily hop-scurry away behind the Christmas trees!
+   * Stage 5 (`respin_ready`): Proud cheerful wave flanking the repaired wheel
+   * for ~1.15s, then happily hop-scurry away behind the Christmas trees!
    */
   private updateRespinReadyExit(dt: number, elapsed: number): void {
     const wasHidden = !this.group.visible;
@@ -1533,7 +3583,6 @@ export class ElfRescueSquad {
       return;
     }
 
-    // Proud wave stations flanking the stand without blocking the wheel face
     const waveSpots: Array<[number, number]> = [
       [-1.72, 1.38],
       [-2.48, 1.05],
@@ -1560,10 +3609,15 @@ export class ElfRescueSquad {
         elf.bodyPivot.rotation.set(-0.04, 0, Math.sin(elapsed * 7 + i) * 0.06);
         elf.leftLegPivot.rotation.x = 0;
         elf.rightLegPivot.rotation.x = 0;
-        elf.leftArmPivot.rotation.set(-2.55, 0, 0.42 + Math.sin(elapsed * 15 + i) * 0.34);
-        elf.rightArmPivot.rotation.set(-2.55, 0, -0.42 - Math.sin(elapsed * 15 + i) * 0.34);
+        elf.leftKneePivot.rotation.x = 0;
+        elf.rightKneePivot.rotation.x = 0;
+        elf.leftArmPivot.rotation.set(-2.45, 0, 0.42 + Math.sin(elapsed * 15 + i) * 0.32);
+        elf.rightArmPivot.rotation.set(-2.45, 0, -0.42 - Math.sin(elapsed * 15 + i) * 0.32);
+        elf.leftElbowPivot.rotation.x = -0.25;
+        elf.rightElbowPivot.rotation.x = -0.25;
         elf.headPivot.rotation.set(-0.08, Math.sin(elapsed * 4 + i) * 0.15, 0);
         this.setElfBubble(elf, 'check', dt, elapsed, i, firstFrame && wasHidden);
+        this.updateFacialActing(elf, 'happy', dt, elapsed, i);
       } else {
         const exitT = clamp01(
           (this.respinExitTimer - waveDuration) / (totalDuration - waveDuration)
@@ -1578,7 +3632,6 @@ export class ElfRescueSquad {
         const hop = Math.abs(stride) * 0.15;
 
         this.applyPose(elf, x, floorY + hop, z, rotY, false, dt);
-        // Smooth tuck-away scale as they disappear behind the Christmas trees
         const fadeScale = 1 - smoothstep(0.76, 1.0, exitT);
         elf.root.scale.setScalar(Math.max(0.001, fadeScale));
 
@@ -1586,14 +3639,18 @@ export class ElfRescueSquad {
         elf.bodyPivot.rotation.set(0.2, 0, 0);
         elf.leftLegPivot.rotation.x = stride * 0.85;
         elf.rightLegPivot.rotation.x = -stride * 0.85;
+        elf.leftKneePivot.rotation.x = Math.max(0, -stride) * 0.65;
+        elf.rightKneePivot.rotation.x = Math.max(0, stride) * 0.65;
         elf.leftArmPivot.rotation.set(-stride * 0.7, 0, 0.25);
         elf.rightArmPivot.rotation.set(stride * 0.7, 0, -0.25);
+        elf.leftElbowPivot.rotation.x = -0.45;
+        elf.rightElbowPivot.rotation.x = -0.45;
         elf.headPivot.rotation.set(0, 0, 0);
         this.setElfBubble(elf, 'none', dt, elapsed, i);
+        this.updateFacialActing(elf, 'happy', dt, elapsed, i);
       }
 
-      elf.hatTipPivot.rotation.z =
-        (elf.role === 'inspector' ? 0.42 : -0.42) + Math.sin(elapsed * 10 + i) * 0.16;
+      this.updateHatSpring(elf, dt, elapsed, i);
     }
   }
 
@@ -1607,6 +3664,8 @@ export class ElfRescueSquad {
       elf.bubbleKind = 'none';
       elf.bubbleScale = 0;
       elf.bubbleSprite.visible = false;
+      elf.hatTipVelZ = 0;
+      elf.hatTipAngleZ = 0;
       elf.root.scale.setScalar(1);
     }
   }
