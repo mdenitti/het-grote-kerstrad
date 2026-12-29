@@ -59,6 +59,86 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
+interface TreeBoughAnchor {
+  tip: THREE.Vector3;
+  hang: THREE.Vector3;
+  coneSpot: THREE.Vector3;
+  azimuth: number;
+  tierFrac: number;
+}
+
+interface TreeArchetypeData {
+  barkGeo: THREE.BufferGeometry;
+  foliageGeo: THREE.BufferGeometry;
+  snowGeo: THREE.BufferGeometry;
+  garlandGeo: THREE.BufferGeometry;
+  bulbPoints: Array<{ pos: THREE.Vector3; warmVariant: number }>;
+  baubleSpots: Array<{ pos: THREE.Vector3; radius: number; variant: number }>;
+  pineconeSpots: Array<{ pos: THREE.Vector3; rotY: number; tilt: number; scale: number }>;
+  crownY: number;
+}
+
+function mergeStaticGeometries(geometries: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  const normalized: THREE.BufferGeometry[] = [];
+  let totalVerts = 0;
+  let allHaveColors = geometries.length > 0;
+
+  for (const g of geometries) {
+    const nonIndexed = g.index ? g.toNonIndexed() : g;
+    if (!nonIndexed.attributes.normal) {
+      nonIndexed.computeVertexNormals();
+    }
+    const pos = nonIndexed.attributes.position;
+    if (!pos || pos.count === 0) {
+      if (nonIndexed !== g) nonIndexed.dispose();
+      continue;
+    }
+    if (!nonIndexed.attributes.color) {
+      allHaveColors = false;
+    }
+    totalVerts += pos.count;
+    normalized.push(nonIndexed);
+  }
+
+  const positions = new Float32Array(totalVerts * 3);
+  const normals = new Float32Array(totalVerts * 3);
+  const uvs = new Float32Array(totalVerts * 2);
+  const colors = allHaveColors ? new Float32Array(totalVerts * 3) : null;
+
+  let offset = 0;
+  for (let gi = 0; gi < normalized.length; gi++) {
+    const ng = normalized[gi];
+    const pos = ng.attributes.position as THREE.BufferAttribute;
+    const norm = ng.attributes.normal as THREE.BufferAttribute;
+    const uv = ng.attributes.uv as THREE.BufferAttribute | undefined;
+    const col = ng.attributes.color as THREE.BufferAttribute | undefined;
+    const count = pos.count;
+
+    positions.set(pos.array as Float32Array, offset * 3);
+    normals.set(norm.array as Float32Array, offset * 3);
+    if (uv) {
+      uvs.set(uv.array as Float32Array, offset * 2);
+    }
+    if (colors && col) {
+      colors.set(col.array as Float32Array, offset * 3);
+    }
+    offset += count;
+
+    if (ng !== geometries[gi]) {
+      ng.dispose();
+    }
+  }
+
+  const merged = new THREE.BufferGeometry();
+  merged.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  merged.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  if (colors) {
+    merged.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  }
+  return merged;
+}
+
 const POINTER_WORLD_POS = new THREE.Vector3(
   WHEEL_CENTER.x,
   WHEEL_CENTER.y + WHEEL_RADIUS + 0.08,
@@ -91,6 +171,9 @@ export class StageEnvironment {
   private stepBulbMat!: THREE.MeshBasicMaterial;
   private garlandBulbMat!: THREE.MeshBasicMaterial;
   private starTopperMat!: THREE.MeshStandardMaterial;
+  private starCoreMat!: THREE.MeshStandardMaterial;
+  private fairyBulbWarmMat!: THREE.MeshStandardMaterial;
+  private fairyBulbAmberMat!: THREE.MeshStandardMaterial;
 
   // Lights
   private hemiLight!: THREE.HemisphereLight;
@@ -105,7 +188,7 @@ export class StageEnvironment {
   // Animated stage props
   private readonly spotlights: SpotlightRig[] = [];
   private readonly lanterns: LanternRef[] = [];
-  private readonly treeTopStars: THREE.Mesh[] = [];
+  private readonly treeTopStars: THREE.Object3D[] = [];
   private fog!: THREE.FogExp2;
 
   // Dynamic mood & animation state
@@ -1324,108 +1407,959 @@ export class StageEnvironment {
   }
 
   /**
-   * Sculpted fluted pine bough tier geometry with organic hanging tips
-   * and vertex-colored evergreen core transitioning to snow-frosted outer boughs.
+   * Generates high-resolution procedural PBR maps for Nordmann spruce pine needles:
+   * dense multi-directional needle sprays, deep shadowed crevices, frosted tips,
+   * matching fibrous bump relief, and matte organic roughness.
    */
-  private createPineTierGeometry(
-    bottomRadius: number,
-    topRadius: number,
-    height: number,
-    flutes: number,
-    seed: number
-  ): THREE.BufferGeometry {
-    const radialSegs = 28;
-    const heightSegs = 6;
-    const geo = new THREE.CylinderGeometry(
-      topRadius,
-      bottomRadius,
-      height,
-      radialSegs,
-      heightSegs,
-      false
-    );
-    const pos = geo.attributes.position as THREE.BufferAttribute;
-    const colors = new Float32Array(pos.count * 3);
+  private createPineNeedleTextures(): {
+    map: THREE.CanvasTexture;
+    bumpMap: THREE.CanvasTexture;
+    roughnessMap: THREE.CanvasTexture;
+  } {
+    const size = 512;
+    const albedoCanvas = document.createElement('canvas');
+    albedoCanvas.width = size;
+    albedoCanvas.height = size;
+    const actx = albedoCanvas.getContext('2d')!;
 
-    const deepPine = new THREE.Color(0x0b3624);
-    const lushPine = new THREE.Color(0x165539);
-    const frostTip = new THREE.Color(0xdbeafd);
-    const tmp = new THREE.Color();
+    const bumpCanvas = document.createElement('canvas');
+    bumpCanvas.width = size;
+    bumpCanvas.height = size;
+    const bctx = bumpCanvas.getContext('2d')!;
 
-    for (let i = 0; i < pos.count; i++) {
-      let x = pos.getX(i);
-      let y = pos.getY(i);
-      let z = pos.getZ(i);
+    const roughCanvas = document.createElement('canvas');
+    roughCanvas.width = size;
+    roughCanvas.height = size;
+    const rctx = roughCanvas.getContext('2d')!;
 
-      const radial = Math.hypot(x, z);
-      const yNorm = (y + height * 0.5) / height; // 0 at bottom skirt, 1 at top crown
-      const angle = Math.atan2(z, x);
+    // Deep recessed spruce shadow bed
+    actx.fillStyle = '#07180f';
+    actx.fillRect(0, 0, size, size);
+    bctx.fillStyle = '#1a1a1a';
+    bctx.fillRect(0, 0, size, size);
+    rctx.fillStyle = '#e5e5e5';
+    rctx.fillRect(0, 0, size, size);
 
-      let fluteFactor = 0;
-      if (radial > 0.01) {
-        const wave = Math.sin(angle * flutes + seed) * 0.5 + 0.5;
-        const microWave = Math.cos(angle * (flutes * 2) - seed * 1.4) * 0.5 + 0.5;
-        fluteFactor = wave * 0.72 + microWave * 0.28;
+    const rng = createRng(601225);
 
-        const skirtWeight = 1.0 - smoothstep(0.15, 0.92, yNorm);
-        const radiusScale = 1.0 + (fluteFactor - 0.35) * 0.26 * skirtWeight;
-        x *= radiusScale;
-        z *= radiusScale;
-
-        // Subtle branch droop along bough tips
-        y -= skirtWeight * fluteFactor * 0.14 * height;
-
-        pos.setXYZ(i, x, y, z);
-      }
-
-      // Rich evergreen shade inside, snow-frosted white on upper slopes & bough tips
-      tmp.copy(deepPine).lerp(lushPine, smoothstep(0.0, 0.75, yNorm));
-      const snowAmount =
-        smoothstep(0.45, 0.96, yNorm) * 0.72 +
-        smoothstep(0.55, 0.98, fluteFactor) * (1.0 - yNorm * 0.5) * 0.48;
-      tmp.lerp(frostTip, Math.min(0.88, snowAmount));
-
-      colors[i * 3] = tmp.r;
-      colors[i * 3 + 1] = tmp.g;
-      colors[i * 3 + 2] = tmp.b;
+    // Draw dark woody twig midribs running along V (top-to-bottom)
+    for (let t = 0; t < 24; t++) {
+      const tx = rng() * size;
+      actx.strokeStyle = 'rgba(42, 26, 15, 0.55)';
+      actx.lineWidth = 2.5 + rng() * 2.5;
+      actx.beginPath();
+      actx.moveTo(tx, 0);
+      actx.lineTo(tx + (rng() - 0.5) * 32, size);
+      actx.stroke();
     }
 
-    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    // Layer 5,400 individual directional spruce needles in feathery herringbone sprays
+    const needlePalette = [
+      '#0b2a19',
+      '#103823',
+      '#174a2f',
+      '#1e593a',
+      '#246444',
+      '#2d6c50',
+      '#134028',
+      '#39745c',
+    ];
+
+    for (let layer = 0; layer < 3; layer++) {
+      const count = layer === 0 ? 2000 : layer === 1 ? 2100 : 1300;
+      for (let i = 0; i < count; i++) {
+        const cx = rng() * size;
+        const cy = rng() * size;
+        const side = rng() > 0.5 ? 1 : -1;
+        const angle = Math.PI * 0.5 + side * (0.28 + rng() * 0.72) + (rng() - 0.5) * 0.25;
+        const len = (layer === 0 ? 18 : layer === 1 ? 15 : 12) + rng() * 14;
+        const width = layer === 0 ? 2.8 : layer === 1 ? 2.1 : 1.5;
+
+        const isFrosted = layer === 2 && rng() > 0.78;
+        const col = isFrosted
+          ? rng() > 0.45
+            ? '#6f9c92'
+            : '#8fb5ae'
+          : needlePalette[Math.floor(rng() * needlePalette.length)];
+
+        const bumpVal =
+          layer === 0
+            ? 85 + Math.floor(rng() * 45)
+            : layer === 1
+              ? 135 + Math.floor(rng() * 55)
+              : 185 + Math.floor(rng() * 65);
+        const roughVal = isFrosted ? 202 : 214 + Math.floor(rng() * 28);
+
+        // Tile seamlessly across borders so UVs wrap cleanly
+        for (const ox of [-size, 0, size]) {
+          for (const oy of [-size, 0, size]) {
+            const sx = cx + ox;
+            const sy = cy + oy;
+            if (sx < -36 || sx > size + 36 || sy < -36 || sy > size + 36) continue;
+            const ex = sx + Math.cos(angle) * len;
+            const ey = sy + Math.sin(angle) * len;
+
+            actx.strokeStyle = col;
+            actx.lineWidth = width;
+            actx.lineCap = 'round';
+            actx.beginPath();
+            actx.moveTo(sx, sy);
+            actx.lineTo(ex, ey);
+            actx.stroke();
+
+            bctx.strokeStyle = `rgb(${bumpVal},${bumpVal},${bumpVal})`;
+            bctx.lineWidth = width;
+            bctx.lineCap = 'round';
+            bctx.beginPath();
+            bctx.moveTo(sx, sy);
+            bctx.lineTo(ex, ey);
+            bctx.stroke();
+
+            rctx.strokeStyle = `rgb(${roughVal},${roughVal},${roughVal})`;
+            rctx.lineWidth = width + 0.5;
+            rctx.beginPath();
+            rctx.moveTo(sx, sy);
+            rctx.lineTo(ex, ey);
+            rctx.stroke();
+          }
+        }
+      }
+    }
+
+    const setup = (canvas: HTMLCanvasElement, srgb: boolean): THREE.CanvasTexture => {
+      const tex = this.track(new THREE.CanvasTexture(canvas));
+      if (srgb) tex.colorSpace = THREE.SRGBColorSpace;
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.RepeatWrapping;
+      tex.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+      return tex;
+    };
+
+    return {
+      map: setup(albedoCanvas, true),
+      bumpMap: setup(bumpCanvas, false),
+      roughnessMap: setup(roughCanvas, false),
+    };
+  }
+
+  /**
+   * Generates gnarled dark spruce bark albedo & bump maps for trunks and exposed lower limbs.
+   */
+  private createSpruceBarkTextures(): {
+    map: THREE.CanvasTexture;
+    bumpMap: THREE.CanvasTexture;
+  } {
+    const size = 256;
+    const colCanvas = document.createElement('canvas');
+    colCanvas.width = size;
+    colCanvas.height = size;
+    const cctx = colCanvas.getContext('2d')!;
+
+    const bumpCanvas = document.createElement('canvas');
+    bumpCanvas.width = size;
+    bumpCanvas.height = size;
+    const bctx = bumpCanvas.getContext('2d')!;
+
+    cctx.fillStyle = '#2d1c12';
+    cctx.fillRect(0, 0, size, size);
+    bctx.fillStyle = '#606060';
+    bctx.fillRect(0, 0, size, size);
+
+    const rng = createRng(602225);
+
+    // Flaky vertical spruce bark plates & deep dark fissures
+    for (let i = 0; i < 240; i++) {
+      const x = rng() * size;
+      const y = rng() * size;
+      const w = 4 + rng() * 14;
+      const h = 24 + rng() * 68;
+      const isFissure = rng() < 0.34;
+
+      cctx.fillStyle = isFissure
+        ? '#140c08'
+        : rng() > 0.5
+          ? '#3f281a'
+          : rng() > 0.25
+            ? '#4d3221'
+            : '#584031';
+      bctx.fillStyle = isFissure ? '#181818' : rng() > 0.4 ? '#b8b8b8' : '#e0e0e0';
+
+      for (const oy of [-size, 0, size]) {
+        cctx.fillRect(x, y + oy, w, h);
+        bctx.fillRect(x, y + oy, w, h);
+      }
+    }
+
+    // Subtle frosty snow dusting in tiny bark crevices
+    for (let i = 0; i < 120; i++) {
+      const x = rng() * size;
+      const y = rng() * size;
+      cctx.fillStyle = `rgba(190, 212, 232, ${(0.08 + rng() * 0.14).toFixed(3)})`;
+      cctx.fillRect(x, y, 2 + rng() * 5, 3 + rng() * 8);
+    }
+
+    const map = this.track(new THREE.CanvasTexture(colCanvas));
+    map.colorSpace = THREE.SRGBColorSpace;
+    map.wrapS = THREE.RepeatWrapping;
+    map.wrapT = THREE.RepeatWrapping;
+    map.repeat.set(2, 5);
+
+    const bumpMap = this.track(new THREE.CanvasTexture(bumpCanvas));
+    bumpMap.wrapS = THREE.RepeatWrapping;
+    bumpMap.wrapT = THREE.RepeatWrapping;
+    bumpMap.repeat.set(2, 5);
+
+    return { map, bumpMap };
+  }
+
+  /**
+   * Generates powdery fluffy bough snow albedo, bump & micro-sparkle roughness maps.
+   */
+  private createTreeSnowTextures(): {
+    map: THREE.CanvasTexture;
+    bumpMap: THREE.CanvasTexture;
+    roughnessMap: THREE.CanvasTexture;
+  } {
+    const size = 512;
+    const colCanvas = document.createElement('canvas');
+    colCanvas.width = size;
+    colCanvas.height = size;
+    const cctx = colCanvas.getContext('2d')!;
+
+    const bumpCanvas = document.createElement('canvas');
+    bumpCanvas.width = size;
+    bumpCanvas.height = size;
+    const bctx = bumpCanvas.getContext('2d')!;
+
+    const roughCanvas = document.createElement('canvas');
+    roughCanvas.width = size;
+    roughCanvas.height = size;
+    const rctx = roughCanvas.getContext('2d')!;
+
+    cctx.fillStyle = '#ddebf9';
+    cctx.fillRect(0, 0, size, size);
+    bctx.fillStyle = '#808080';
+    bctx.fillRect(0, 0, size, size);
+    rctx.fillStyle = '#c8c8c8';
+    rctx.fillRect(0, 0, size, size);
+
+    const rng = createRng(603225);
+
+    // Soft organic powdery snow clumps
+    for (let i = 0; i < 420; i++) {
+      const x = rng() * size;
+      const y = rng() * size;
+      const r = 10 + rng() * 28;
+      const bright = rng() > 0.35;
+
+      const grad = cctx.createRadialGradient(x, y, 0, x, y, r);
+      grad.addColorStop(0, bright ? 'rgba(255,255,255,0.22)' : 'rgba(155,188,228,0.16)');
+      grad.addColorStop(1, 'rgba(255,255,255,0)');
+      cctx.fillStyle = grad;
+      cctx.beginPath();
+      cctx.arc(x, y, r, 0, Math.PI * 2);
+      cctx.fill();
+
+      const bgrad = bctx.createRadialGradient(x, y, 0, x, y, r);
+      bgrad.addColorStop(0, bright ? 'rgba(235,235,235,0.3)' : 'rgba(40,40,40,0.25)');
+      bgrad.addColorStop(1, 'rgba(128,128,128,0)');
+      bctx.fillStyle = bgrad;
+      bctx.beginPath();
+      bctx.arc(x, y, r, 0, Math.PI * 2);
+      bctx.fill();
+    }
+
+    // Crisp micro-crystalline ice glints in roughness map
+    for (let i = 0; i < 1600; i++) {
+      const x = rng() * size;
+      const y = rng() * size;
+      const isGlint = rng() > 0.88;
+      rctx.fillStyle = isGlint ? '#303030' : '#d2d2d2';
+      rctx.fillRect(x, y, isGlint ? 2 : 3, isGlint ? 2 : 3);
+    }
+
+    const setup = (canvas: HTMLCanvasElement, srgb: boolean): THREE.CanvasTexture => {
+      const tex = this.track(new THREE.CanvasTexture(canvas));
+      if (srgb) tex.colorSpace = THREE.SRGBColorSpace;
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.RepeatWrapping;
+      return tex;
+    };
+
+    return {
+      map: setup(colCanvas, true),
+      bumpMap: setup(bumpCanvas, false),
+      roughnessMap: setup(roughCanvas, false),
+    };
+  }
+
+  /**
+   * Builds one sculpted 3D drooping Nordmann spruce pine bough spray in local space
+   * (extending outward along +Z with gravity sag, upturned Nordmann tip, serrated
+   * feathery edges, vaulted volumetric cross-section, and baked AO vertex colors).
+   */
+  private buildPineSprayGeometry(
+    length: number,
+    maxWidth: number,
+    thickness: number,
+    droop: number,
+    tipCurl: number,
+    seed: number,
+    segs = 6
+  ): THREE.BufferGeometry {
+    const ringVerts = 6;
+    const positions: number[] = [];
+    const uvs: number[] = [];
+    const colors: number[] = [];
+
+    const innerShadow = new THREE.Color(0x28382f);
+    const undersideShade = new THREE.Color(0x526b5f);
+    const midLush = new THREE.Color(0xd2e6d9);
+    const outerTip = new THREE.Color(0xf2faf6);
+    const tmpCol = new THREE.Color();
+
+    const rings: Array<Array<{ x: number; y: number; z: number; u: number; v: number; c: THREE.Color }>> = [];
+
+    for (let s = 0; s <= segs; s++) {
+      const u = s / segs;
+      const z = u * length;
+      // Graceful gravity droop under winter snow + classic Nordmann upward tip curl
+      const spineY =
+        -Math.sin(u * Math.PI * 0.74) * droop * length -
+        u * 0.14 * length +
+        Math.pow(u, 3.0) * tipCurl * length;
+
+      // Serrated multi-lobed pine frond silhouette width envelope
+      const baseEnv = Math.sin(Math.pow(u, 0.72) * Math.PI * 0.94);
+      const serration = 0.84 + 0.16 * Math.sin(u * Math.PI * 5.0 + seed);
+      const w = Math.max(0.015, maxWidth * (0.28 * (1 - u) + 0.96 * baseEnv) * serration * (1 - u * 0.12));
+
+      const topH = thickness * (0.72 + 0.28 * Math.sin(u * Math.PI)) * (1 - u * 0.55);
+      const botH = thickness * 0.52 * (1 - u * 0.65);
+
+      const radialAO = smoothstep(0.0, 0.58, u);
+      const ring: Array<{ x: number; y: number; z: number; u: number; v: number; c: THREE.Color }> = [];
+
+      // 6-vertex vaulted cross-section ordered CCW when looking from +Z toward origin
+      const pts: Array<[number, number, number, number]> = [
+        [0, spineY + topH, 0.5, 1.0], // 0: top center ridge
+        [-w * 0.54, spineY + topH * 0.45, 0.24, 0.94], // 1: left shoulder
+        [-w, spineY - botH * 0.22, 0.0, 0.82], // 2: left feathery edge
+        [0, spineY - botH, 0.5, 0.45], // 3: shaded underside keel
+        [w, spineY - botH * 0.22, 1.0, 0.82], // 4: right feathery edge
+        [w * 0.54, spineY + topH * 0.45, 0.76, 0.94], // 5: right shoulder
+      ];
+
+      for (let k = 0; k < ringVerts; k++) {
+        const [px, py, texU, vertLight] = pts[k];
+        // Subtle organic jagged feather offset along outer wing edges
+        const edgeJitter =
+          (k === 2 || k === 4) ? Math.sin(s * 2.7 + seed + k) * 0.04 * length : 0;
+
+        tmpCol.copy(innerShadow).lerp(midLush, radialAO);
+        if (u > 0.62) {
+          tmpCol.lerp(outerTip, smoothstep(0.62, 1.0, u) * 0.45);
+        }
+        if (vertLight < 0.6) {
+          tmpCol.lerp(undersideShade, 0.62);
+        } else {
+          tmpCol.multiplyScalar(vertLight);
+        }
+
+        ring.push({
+          x: px,
+          y: py + (k === 2 || k === 4 ? -0.025 * Math.sin(u * Math.PI) : 0),
+          z: z + edgeJitter,
+          u: texU * 1.4,
+          v: u * length * 1.55,
+          c: tmpCol.clone(),
+        });
+      }
+      rings.push(ring);
+    }
+
+    const pushVert = (v: { x: number; y: number; z: number; u: number; v: number; c: THREE.Color }): void => {
+      positions.push(v.x, v.y, v.z);
+      uvs.push(v.u, v.v);
+      colors.push(v.c.r, v.c.g, v.c.b);
+    };
+
+    // Stitch CCW outward quads along segments
+    for (let s = 0; s < segs; s++) {
+      const r0 = rings[s];
+      const r1 = rings[s + 1];
+      for (let k = 0; k < ringVerts; k++) {
+        const kn = (k + 1) % ringVerts;
+        const a = r0[k];
+        const b = r0[kn];
+        const c = r1[kn];
+        const d = r1[k];
+        pushVert(a);
+        pushVert(b);
+        pushVert(c);
+        pushVert(a);
+        pushVert(c);
+        pushVert(d);
+      }
+    }
+
+    // Tapered feathery tip cap
+    const lastRing = rings[segs];
+    const tipZ = length * 1.09;
+    const tipY =
+      (-Math.sin(Math.PI * 0.74) * droop - 0.14 + tipCurl * 1.08) * length + 0.015;
+    const tipVert = {
+      x: 0,
+      y: tipY,
+      z: tipZ,
+      u: 0.7,
+      v: length * 1.7,
+      c: outerTip.clone(),
+    };
+    for (let k = 0; k < ringVerts; k++) {
+      const kn = (k + 1) % ringVerts;
+      pushVert(lastRing[k]);
+      pushVert(lastRing[kn]);
+      pushVert(tipVert);
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    geo.computeVertexNormals();
+    return geo;
+  }
+
+  /**
+   * Builds an organic rounded pillow of heavy winter snow draped cleanly along
+   * the upper surface of a drooping Nordmann spruce bough.
+   */
+  private buildBoughSnowDriftGeometry(
+    length: number,
+    maxWidth: number,
+    boughThickness: number,
+    droop: number,
+    tipCurl: number,
+    startU: number,
+    endU: number,
+    snowHeight: number,
+    seed: number
+  ): THREE.BufferGeometry {
+    const segs = 5;
+    const ringVerts = 6;
+    const positions: number[] = [];
+    const uvs: number[] = [];
+    const colors: number[] = [];
+
+    const snowCrest = new THREE.Color(0xf6faff);
+    const snowEdge = new THREE.Color(0xc5dcf5);
+    const snowUnder = new THREE.Color(0x88aad4);
+
+    const rings: Array<Array<{ x: number; y: number; z: number; u: number; v: number; c: THREE.Color }>> = [];
+
+    for (let s = 0; s <= segs; s++) {
+      const localT = s / segs;
+      const u = THREE.MathUtils.lerp(startU, endU, localT);
+      const z = u * length;
+      const spineY =
+        -Math.sin(u * Math.PI * 0.74) * droop * length -
+        u * 0.14 * length +
+        Math.pow(u, 3.0) * tipCurl * length;
+
+      const baseEnv = Math.sin(Math.pow(u, 0.72) * Math.PI * 0.94);
+      const serration = 0.85 + 0.15 * Math.sin(u * Math.PI * 5.0 + seed);
+      const boughW = Math.max(0.02, maxWidth * (0.28 * (1 - u) + 0.96 * baseEnv) * serration * (1 - u * 0.12));
+      const boughTopH = boughThickness * (0.72 + 0.28 * Math.sin(u * Math.PI)) * (1 - u * 0.55);
+
+      // Pinch snow cushion smoothly to zero at startU & endU with lumpy pillow fullness in between
+      const capEnv = Math.sin(localT * Math.PI);
+      const clump = 0.84 + 0.22 * Math.sin(localT * Math.PI * 3.0 + seed * 1.7);
+      const sw = boughW * (0.58 + 0.32 * capEnv) * clump;
+      const sh = snowHeight * Math.pow(capEnv, 0.65) * clump;
+      const baseY = spineY + boughTopH * 0.52;
+
+      const pts: Array<[number, number, number, THREE.Color]> = [
+        [0, baseY + sh * 1.28, 0.5, snowCrest],
+        [-sw * 0.58, baseY + sh * 0.92, 0.22, snowCrest],
+        [-sw, baseY + sh * 0.14, 0.0, snowEdge],
+        [0, baseY - sh * 0.12, 0.5, snowUnder],
+        [sw, baseY + sh * 0.14, 1.0, snowEdge],
+        [sw * 0.58, baseY + sh * 0.92, 0.78, snowCrest],
+      ];
+
+      const ring = pts.map(([px, py, tu, col]) => ({
+        x: px,
+        y: py,
+        z,
+        u: tu,
+        v: localT * 1.4,
+        c: col,
+      }));
+      rings.push(ring);
+    }
+
+    const pushVert = (v: { x: number; y: number; z: number; u: number; v: number; c: THREE.Color }): void => {
+      positions.push(v.x, v.y, v.z);
+      uvs.push(v.u, v.v);
+      colors.push(v.c.r, v.c.g, v.c.b);
+    };
+
+    for (let s = 0; s < segs; s++) {
+      const r0 = rings[s];
+      const r1 = rings[s + 1];
+      for (let k = 0; k < ringVerts; k++) {
+        const kn = (k + 1) % ringVerts;
+        pushVert(r0[k]);
+        pushVert(r0[kn]);
+        pushVert(r1[kn]);
+        pushVert(r0[k]);
+        pushVert(r1[kn]);
+        pushVert(r1[k]);
+      }
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    geo.computeVertexNormals();
+    return geo;
+  }
+
+  /**
+   * Builds one complete Blender-grade Nordmann Spruce tree archetype:
+   * curved gnarled trunk + exposed lower branch limbs + 10 staggered bough whorls
+   * + dense feathered crown spire + organic draped heavy snow drifts + catenary
+   * fairy-light garland cables + exact anchor lists for bulbs, baubles & pinecones.
+   */
+  private createNordmannSpruceArchetype(seed: number): TreeArchetypeData {
+    const rng = createRng(seed);
+    const barkGeos: THREE.BufferGeometry[] = [];
+    const foliageGeos: THREE.BufferGeometry[] = [];
+    const snowGeos: THREE.BufferGeometry[] = [];
+    const garlandGeos: THREE.BufferGeometry[] = [];
+
+    const anchors: TreeBoughAnchor[] = [];
+    const baubleSpots: Array<{ pos: THREE.Vector3; radius: number; variant: number }> = [];
+    const pineconeSpots: Array<{ pos: THREE.Vector3; rotY: number; tilt: number; scale: number }> = [];
+
+    // 1. Gently curved gnarled bark trunk (y = 0.0 .. 5.28)
+    const trunkHeight = 5.28;
+    const trunkGeo = new THREE.CylinderGeometry(0.042, 0.29, trunkHeight, 12, 14, false);
+    trunkGeo.translate(0, trunkHeight * 0.5, 0);
+    const tPos = trunkGeo.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < tPos.count; i++) {
+      const x = tPos.getX(i);
+      const y = tPos.getY(i);
+      const z = tPos.getZ(i);
+      const hFrac = y / trunkHeight;
+      // Subtle organic natural trunk sway & flared root buttress
+      const swayX = Math.sin(hFrac * Math.PI * 1.4 + seed) * 0.055 * (1 - hFrac * 0.4);
+      const swayZ = Math.cos(hFrac * Math.PI * 1.1 - seed) * 0.045 * (1 - hFrac * 0.4);
+      const rootFlare = y < 0.6 ? 1 + (1 - y / 0.6) * 0.26 * (0.7 + 0.3 * Math.sin(Math.atan2(z, x) * 5)) : 1;
+      tPos.setXYZ(i, x * rootFlare + swayX, y, z * rootFlare + swayZ);
+    }
+    trunkGeo.computeVertexNormals();
+    barkGeos.push(trunkGeo);
+
+    const getTrunkCenter = (y: number): { x: number; z: number } => {
+      const hFrac = Math.min(1, Math.max(0, y / trunkHeight));
+      return {
+        x: Math.sin(hFrac * Math.PI * 1.4 + seed) * 0.055 * (1 - hFrac * 0.4),
+        z: Math.cos(hFrac * Math.PI * 1.1 - seed) * 0.045 * (1 - hFrac * 0.4),
+      };
+    };
+
+    // 2. 10 Richly Layered Staggered Pine Bough Whorls (96+ drooping sculpted 3D boughs!)
+    const whorls = [
+      { y: 0.78, count: 13, length: 1.92, width: 0.60, thick: 0.23, droop: 0.24, curl: 0.17, snowProb: 0.88 },
+      { y: 1.24, count: 12, length: 1.76, width: 0.56, thick: 0.22, droop: 0.23, curl: 0.17, snowProb: 0.90 },
+      { y: 1.70, count: 11, length: 1.56, width: 0.52, thick: 0.20, droop: 0.22, curl: 0.16, snowProb: 0.92 },
+      { y: 2.15, count: 10, length: 1.38, width: 0.48, thick: 0.19, droop: 0.21, curl: 0.16, snowProb: 0.94 },
+      { y: 2.58, count: 10, length: 1.20, width: 0.44, thick: 0.18, droop: 0.20, curl: 0.15, snowProb: 0.95 },
+      { y: 3.00, count: 9, length: 1.03, width: 0.40, thick: 0.17, droop: 0.18, curl: 0.15, snowProb: 0.95 },
+      { y: 3.40, count: 8, length: 0.86, width: 0.36, thick: 0.15, droop: 0.17, curl: 0.14, snowProb: 0.96 },
+      { y: 3.78, count: 7, length: 0.69, width: 0.31, thick: 0.14, droop: 0.15, curl: 0.13, snowProb: 0.96 },
+      { y: 4.14, count: 6, length: 0.53, width: 0.26, thick: 0.13, droop: 0.12, curl: 0.12, snowProb: 0.98 },
+      { y: 4.48, count: 6, length: 0.39, width: 0.21, thick: 0.11, droop: 0.09, curl: 0.10, snowProb: 1.0 },
+    ];
+
+    const mat4 = new THREE.Matrix4();
+    const quat = new THREE.Quaternion();
+    const euler = new THREE.Euler();
+    const posVec = new THREE.Vector3();
+    const scaleVec = new THREE.Vector3(1, 1, 1);
+
+    const goldenAngle = 2.39996323;
+
+    whorls.forEach((tier, tIdx) => {
+      const tierFrac = tIdx / (whorls.length - 1);
+      const baseAngle = tIdx * goldenAngle + seed * 0.7;
+
+      for (let b = 0; b < tier.count; b++) {
+        const azimuth =
+          baseAngle + (b / tier.count) * Math.PI * 2 + (rng() - 0.5) * (0.42 / Math.sqrt(tier.count));
+        const yOff = tier.y + (rng() - 0.5) * 0.14;
+        const len = tier.length * (0.86 + rng() * 0.26);
+        const width = tier.width * (0.88 + rng() * 0.24);
+        const thick = tier.thick * (0.9 + rng() * 0.2);
+        const droop = tier.droop * (0.85 + rng() * 0.3);
+        const curl = tier.curl * (0.85 + rng() * 0.3);
+        const pitchTilt = -0.06 + tierFrac * 0.18 + (rng() - 0.5) * 0.09;
+        const rollJitter = (rng() - 0.5) * 0.14;
+
+        const trunkC = getTrunkCenter(yOff);
+        posVec.set(trunkC.x, yOff, trunkC.z);
+        euler.set(-pitchTilt, azimuth, rollJitter, 'YXZ');
+        quat.setFromEuler(euler);
+        mat4.compose(posVec, quat, scaleVec);
+
+        // Exposed woody branch limb visible beneath the bottom 3 whorls
+        if (tIdx < 3 && b % 2 === 0) {
+          const limbLen = len * 0.68;
+          const limbGeo = new THREE.CylinderGeometry(0.018, 0.046, limbLen, 5, 1, false);
+          limbGeo.rotateX(Math.PI / 2);
+          limbGeo.translate(0, -thick * 0.42, limbLen * 0.5);
+          limbGeo.applyMatrix4(mat4);
+          barkGeos.push(limbGeo);
+        }
+
+        // Main sculpted pine bough spray
+        const mainSpray = this.buildPineSprayGeometry(
+          len,
+          width,
+          thick,
+          droop,
+          curl,
+          seed + tIdx * 17 + b * 3.1
+        );
+        mainSpray.applyMatrix4(mat4);
+        foliageGeos.push(mainSpray);
+
+        // Secondary lateral sub-shoots branching left & right for lush bushy 3D volume
+        if (tIdx < 8) {
+          const shootPairs = tIdx < 4 ? 2 : 1;
+          for (let sp = 0; sp < shootPairs; sp++) {
+            const attachU = sp === 0 ? 0.44 : 0.68;
+            const attachZ = attachU * len;
+            const attachY =
+              (-Math.sin(attachU * Math.PI * 0.74) * droop - attachU * 0.14 + Math.pow(attachU, 3.0) * curl) *
+              len;
+            const subLen = len * (sp === 0 ? 0.48 : 0.34);
+            const subW = width * (sp === 0 ? 0.58 : 0.46);
+
+            for (const side of [-1, 1] as const) {
+              const subSpray = this.buildPineSprayGeometry(
+                subLen,
+                subW,
+                thick * 0.72,
+                droop * 0.75,
+                curl * 0.8,
+                seed + tIdx * 23 + b * 5 + side * 7 + sp,
+                4
+              );
+              const subMat = new THREE.Matrix4().compose(
+                new THREE.Vector3(side * width * 0.14, attachY, attachZ),
+                new THREE.Quaternion().setFromEuler(
+                  new THREE.Euler(0.06, side * (0.56 - sp * 0.08), side * -0.1, 'YXZ')
+                ),
+                scaleVec
+              );
+              subSpray.applyMatrix4(subMat);
+              subSpray.applyMatrix4(mat4);
+              foliageGeos.push(subSpray);
+            }
+          }
+        }
+
+        // Organic heavy winter snow cushion draped on the upper bough surface
+        if (rng() < tier.snowProb) {
+          const startU = 0.22 + rng() * 0.14;
+          const endU = 0.86 + rng() * 0.14;
+          const snowH = (0.055 + tierFrac * 0.025 + rng() * 0.032) * (0.85 + len * 0.15);
+          const snowDrift = this.buildBoughSnowDriftGeometry(
+            len,
+            width,
+            thick,
+            droop,
+            curl,
+            startU,
+            endU,
+            snowH,
+            seed + tIdx * 31 + b * 2.7
+          );
+          snowDrift.applyMatrix4(mat4);
+          snowGeos.push(snowDrift);
+        }
+
+        // Record exact outer bough tip & underside hanging coordinates for garlands, baubles & pinecones
+        const tipLocalY = (-Math.sin(0.92 * Math.PI * 0.74) * droop - 0.92 * 0.14 + Math.pow(0.92, 3.0) * curl) * len;
+        const tipWorld = new THREE.Vector3(0, tipLocalY + 0.03, len * 0.94).applyMatrix4(mat4);
+        const hangLocalY = (-Math.sin(0.76 * Math.PI * 0.74) * droop - 0.76 * 0.14 + Math.pow(0.76, 3.0) * curl) * len;
+        const hangWorld = new THREE.Vector3(0, hangLocalY - thick * 0.55 - 0.04, len * 0.78).applyMatrix4(mat4);
+        const coneWorld = new THREE.Vector3(
+          (rng() - 0.5) * width * 0.35,
+          hangLocalY + thick * 0.12,
+          len * (0.62 + rng() * 0.16)
+        ).applyMatrix4(mat4);
+
+        anchors.push({
+          tip: tipWorld,
+          hang: hangWorld,
+          coneSpot: coneWorld,
+          azimuth: ((azimuth % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2),
+          tierFrac,
+        });
+      }
+    });
+
+    // 3. Lush Feathered Spire Crown Tuft (y = 4.72 .. 5.38) right beneath the Bethlehem star
+    const crownLevels = [
+      { y: 4.74, count: 6, len: 0.34, w: 0.18, tilt: 0.32 },
+      { y: 4.98, count: 5, len: 0.26, w: 0.14, tilt: 0.52 },
+      { y: 5.18, count: 4, len: 0.19, w: 0.10, tilt: 0.76 },
+    ];
+    crownLevels.forEach((lvl, li) => {
+      const tc = getTrunkCenter(lvl.y);
+      for (let c = 0; c < lvl.count; c++) {
+        const az = (c / lvl.count) * Math.PI * 2 + li * 1.1 + seed;
+        const spray = this.buildPineSprayGeometry(
+          lvl.len,
+          lvl.w,
+          0.085,
+          0.05,
+          0.08,
+          seed + li * 11 + c,
+          4
+        );
+        posVec.set(tc.x, lvl.y, tc.z);
+        euler.set(-lvl.tilt, az, 0, 'YXZ');
+        quat.setFromEuler(euler);
+        mat4.compose(posVec, quat, scaleVec);
+        spray.applyMatrix4(mat4);
+        foliageGeos.push(spray);
+
+        const capSnow = this.buildBoughSnowDriftGeometry(
+          lvl.len,
+          lvl.w,
+          0.085,
+          0.05,
+          0.08,
+          0.25,
+          0.95,
+          0.048,
+          seed + li * 19 + c
+        );
+        capSnow.applyMatrix4(mat4);
+        snowGeos.push(capSnow);
+      }
+    });
+
+    // 4. Draped Catenary Fairy-Light Garland Cable spiraling naturally from bough tip to bough tip
+    const spiralTurns = 5.4;
+    const sampleCount = 34;
+    const garlandAnchorPts: THREE.Vector3[] = [];
+    for (let s = 0; s < sampleCount; s++) {
+      const frac = s / (sampleCount - 1);
+      const targetAngle = (frac * spiralTurns * Math.PI * 2 + seed * 0.5) % (Math.PI * 2);
+      const targetY = 0.85 + frac * 3.85;
+
+      // Snap smoothly to nearest actual outer bough tip at this height & azimuth!
+      let best: TreeBoughAnchor | null = null;
+      let bestScore = Infinity;
+      for (const a of anchors) {
+        let dAng = Math.abs(a.azimuth - targetAngle);
+        if (dAng > Math.PI) dAng = Math.PI * 2 - dAng;
+        const dy = Math.abs(a.tip.y - targetY);
+        const score = dy * 2.2 + dAng * 0.9;
+        if (score < bestScore) {
+          bestScore = score;
+          best = a;
+        }
+      }
+      if (best) {
+        // Push outward by 0.04m so garland drapes cleanly over outer needles
+        const out = new THREE.Vector3(best.tip.x, 0, best.tip.z).normalize().multiplyScalar(0.045);
+        garlandAnchorPts.push(new THREE.Vector3(best.tip.x + out.x, best.tip.y - 0.02, best.tip.z + out.z));
+      }
+    }
+
+    const bulbPoints: Array<{ pos: THREE.Vector3; warmVariant: number }> = [];
+    for (let i = 0; i < garlandAnchorPts.length - 1; i++) {
+      const p0 = garlandAnchorPts[i];
+      const p1 = garlandAnchorPts[i + 1];
+      const span = p0.distanceTo(p1);
+      const mid = new THREE.Vector3().addVectors(p0, p1).multiplyScalar(0.5);
+      // Push catenary curve gently outward past the canopy radius & droop naturally with gravity
+      const midHoriz = new THREE.Vector3(mid.x, 0, mid.z);
+      const r0 = Math.hypot(p0.x, p0.z);
+      const r1 = Math.hypot(p1.x, p1.z);
+      const targetR = (r0 + r1) * 0.5 + 0.04;
+      if (midHoriz.lengthSq() > 0.001) {
+        midHoriz.setLength(targetR);
+        mid.x = midHoriz.x;
+        mid.z = midHoriz.z;
+      }
+      mid.y -= Math.min(0.24, 0.08 + span * 0.14);
+
+      const curve = new THREE.QuadraticBezierCurve3(p0, mid, p1);
+      const cableGeo = new THREE.TubeGeometry(curve, 7, 0.011, 5, false);
+      garlandGeos.push(cableGeo);
+
+      // Hang 2 to 3 miniature glass fairy bulbs cleanly along each draped catenary swag
+      const bulbsOnSpan = span > 0.62 ? 3 : 2;
+      for (let b = 0; b < bulbsOnSpan; b++) {
+        const t = (b + 0.5) / bulbsOnSpan;
+        const pt = curve.getPoint(t);
+        pt.y -= 0.026;
+        bulbPoints.push({
+          pos: pt,
+          warmVariant: (i + b) % 2,
+        });
+      }
+    }
+
+    // 5. Select Hand-Blown Glass Bauble hanging points directly underneath outer boughs
+    //    and warm brown Pinecone nestling spots (strictly anchored to real boughs!)
+    for (let i = 0; i < anchors.length; i++) {
+      const a = anchors[i];
+      if (a.tierFrac < 0.88 && i % 3 === 1) {
+        const rad = (0.088 + rng() * 0.036) * (1.0 - a.tierFrac * 0.28);
+        baubleSpots.push({
+          pos: new THREE.Vector3(a.hang.x, a.hang.y - rad * 0.85, a.hang.z),
+          radius: rad,
+          variant: baubleSpots.length % 4,
+        });
+      } else if (a.tierFrac < 0.82 && i % 6 === 2) {
+        pineconeSpots.push({
+          pos: a.coneSpot.clone(),
+          rotY: a.azimuth + (rng() - 0.5) * 0.6,
+          tilt: 0.22 + rng() * 0.35,
+          scale: (0.85 + rng() * 0.35) * (1.0 - a.tierFrac * 0.22),
+        });
+      }
+    }
+
+    // Merge all static archetype meshes into 4 ultra-fast BufferGeometries & dispose pieces
+    const barkGeo = this.track(mergeStaticGeometries(barkGeos));
+    const foliageGeo = this.track(mergeStaticGeometries(foliageGeos));
+    const snowGeo = this.track(mergeStaticGeometries(snowGeos));
+    const garlandGeo = this.track(mergeStaticGeometries(garlandGeos));
+
+    for (const g of barkGeos) g.dispose();
+    for (const g of foliageGeos) g.dispose();
+    for (const g of snowGeos) g.dispose();
+    for (const g of garlandGeos) g.dispose();
+
+    return {
+      barkGeo,
+      foliageGeo,
+      snowGeo,
+      garlandGeo,
+      bulbPoints,
+      baubleSpots,
+      pineconeSpots,
+      crownY: 5.42,
+    };
+  }
+
+  /**
+   * Builds a sculpted 3D faceted beveled brass 8-point Bethlehem star geometry
+   * with sharp raised ridge pyramids so spotlights catch crisp metallic highlights.
+   */
+  private createFacetedBethlehemStarGeometry(
+    majorR: number,
+    minorR: number,
+    innerR: number,
+    depth: number
+  ): THREE.BufferGeometry {
+    const positions: number[] = [];
+    const points = 8; // alternating tall cardinal & medium diagonal rays
+    const ring: Array<{ x: number; y: number }> = [];
+
+    for (let i = 0; i < points * 2; i++) {
+      const a = (i / (points * 2)) * Math.PI * 2 + Math.PI / 2;
+      let r: number;
+      if (i % 2 === 1) {
+        r = innerR;
+      } else {
+        const rayIdx = i / 2;
+        // Elongate bottom/top cardinal spires slightly for classic Bethlehem silhouette
+        r = rayIdx % 2 === 0 ? (rayIdx === 2 ? majorR * 1.12 : majorR) : minorR;
+      }
+      ring.push({ x: Math.cos(a) * r, y: Math.sin(a) * r });
+    }
+
+    const total = ring.length;
+    for (let i = 0; i < total; i++) {
+      const p0 = ring[i];
+      const p1 = ring[(i + 1) % total];
+      // Front faceted pyramid triangle (+Z apex)
+      positions.push(0, 0, depth, p0.x, p0.y, 0, p1.x, p1.y, 0);
+      // Back faceted pyramid triangle (-Z apex)
+      positions.push(0, 0, -depth, p1.x, p1.y, 0, p0.x, p0.y, 0);
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
     geo.computeVertexNormals();
     return this.track(geo);
   }
 
   /**
-   * Creates an extruded 5-point 3D Christmas star topper geometry.
+   * Builds a miniature hand-blown glass teardrop fairy-light bulb geometry.
    */
-  private createStarTopperGeometry(outerR: number, innerR: number): THREE.BufferGeometry {
-    const shape = new THREE.Shape();
-    const spikes = 5;
-    for (let i = 0; i < spikes * 2; i++) {
-      const r = i % 2 === 0 ? outerR : innerR;
-      const a = (i / (spikes * 2)) * Math.PI * 2 + Math.PI / 2;
-      const x = Math.cos(a) * r;
-      const y = Math.sin(a) * r;
-      if (i === 0) shape.moveTo(x, y);
-      else shape.lineTo(x, y);
-    }
-    shape.closePath();
-
-    const geo = new THREE.ExtrudeGeometry(shape, {
-      depth: 0.08,
-      bevelEnabled: true,
-      bevelThickness: 0.035,
-      bevelSize: 0.03,
-      bevelSegments: 2,
-    });
-    geo.center();
-    return this.track(geo);
+  private createFairyBulbGeometry(): THREE.BufferGeometry {
+    const pts = [
+      new THREE.Vector2(0.001, -0.044),
+      new THREE.Vector2(0.015, -0.032),
+      new THREE.Vector2(0.023, -0.012),
+      new THREE.Vector2(0.021, 0.008),
+      new THREE.Vector2(0.013, 0.024),
+      new THREE.Vector2(0.011, 0.036),
+      new THREE.Vector2(0.001, 0.038),
+    ];
+    return this.track(new THREE.LatheGeometry(pts, 8));
   }
 
   /**
-   * Builds 8 lush multi-tiered hero 3D Christmas trees in a grand crescent behind and
-   * flanking the wheel, twinkling spiraling fairy lights, glossy instanced ornaments,
-   * glowing star toppers, and decorative gift clusters.
+   * Builds a metallic scalloped ornament crown cap + thin wire hanger loop (unit bauble scale).
+   */
+  private createBaubleCapAndHangerGeometry(): THREE.BufferGeometry {
+    const capGeo = new THREE.CylinderGeometry(0.24, 0.30, 0.24, 8);
+    capGeo.translate(0, 1.06, 0);
+    const loopGeo = new THREE.TorusGeometry(0.16, 0.034, 6, 12);
+    loopGeo.translate(0, 1.32, 0);
+    const merged = mergeStaticGeometries([capGeo, loopGeo]);
+    capGeo.dispose();
+    loopGeo.dispose();
+    return this.track(merged);
+  }
+
+  /**
+   * Builds a sculpted ribbed 3D woodland pinecone geometry.
+   */
+  private createPineconeGeometry(): THREE.BufferGeometry {
+    const pts: THREE.Vector2[] = [];
+    const steps = 15;
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps; // 0 bottom tip -> 1 top stem
+      const env = Math.sin(t * Math.PI) * (0.75 + 0.35 * (1 - t));
+      const scaleRidge = 0.78 + 0.26 * Math.abs(Math.sin(t * Math.PI * 5.5));
+      const r = Math.max(0.002, 0.068 * env * scaleRidge);
+      const y = (t - 0.5) * 0.21;
+      pts.push(new THREE.Vector2(r, y));
+    }
+    return this.track(new THREE.LatheGeometry(pts, 9));
+  }
+
+  /**
+   * Builds 8 Blender-artist quality Snow-Laden Nordmann Spruce Christmas Trees in a grand
+   * crescent behind and flanking the wheel: multi-bough textured pine whorls, draped heavy
+   * snow drifts, catenary fairy-light garlands with miniature glass bulbs, hand-blown glass
+   * baubles with brass caps & hangers, nestled pinecones, filigree brass Bethlehem star
+   * toppers, and clustered wrapped presents around the tree bases.
    */
   private buildChristmasTreesAndPresents(): void {
     const forestGroup = new THREE.Group();
@@ -1433,196 +2367,350 @@ export class StageEnvironment {
 
     const rng = createRng(12252025);
 
+    // 1. Shared high-res procedural PBR materials
+    const barkTex = this.createSpruceBarkTextures();
+    const pineTex = this.createPineNeedleTextures();
+    const snowTex = this.createTreeSnowTextures();
+
     const trunkMat = this.track(
       new THREE.MeshStandardMaterial({
-        color: 0x3b2417,
+        map: barkTex.map,
+        bumpMap: barkTex.bumpMap,
+        bumpScale: 0.08,
         roughness: 0.92,
-        metalness: 0.04,
-      })
-    );
-    const pineMat = this.track(
-      new THREE.MeshStandardMaterial({
-        vertexColors: true,
-        roughness: 0.74,
-        metalness: 0.04,
+        metalness: 0.03,
       })
     );
 
+    const pineMat = this.track(
+      new THREE.MeshStandardMaterial({
+        map: pineTex.map,
+        bumpMap: pineTex.bumpMap,
+        bumpScale: 0.14,
+        roughnessMap: pineTex.roughnessMap,
+        roughness: 0.9,
+        metalness: 0.02,
+        vertexColors: true,
+      })
+    );
+
+    const treeSnowMat = this.track(
+      new THREE.MeshStandardMaterial({
+        map: snowTex.map,
+        bumpMap: snowTex.bumpMap,
+        bumpScale: 0.055,
+        roughnessMap: snowTex.roughnessMap,
+        roughness: 0.8,
+        metalness: 0.03,
+        vertexColors: true,
+      })
+    );
+
+    const garlandCableMat = this.track(
+      new THREE.MeshStandardMaterial({
+        color: 0x0f2719,
+        roughness: 0.65,
+        metalness: 0.2,
+      })
+    );
+
+    // Crisp faceted brushed-brass Bethlehem star + restrained glowing warm amber center jewel
     this.starTopperMat = this.track(
       new THREE.MeshStandardMaterial({
-        color: 0xffe28a,
-        emissive: 0xffbe42,
-        emissiveIntensity: 1.95,
-        metalness: 0.65,
+        color: 0xe8be5a,
+        emissive: 0xc98b24,
+        emissiveIntensity: 0.42,
+        metalness: 0.88,
         roughness: 0.22,
       })
     );
-
-    // Shared sculpted pine tier geometries (5 stacked bough tiers)
-    const tierSpecs = [
-      { bottomR: 1.72, topR: 0.42, h: 1.65, y: 1.38, flutes: 9 },
-      { bottomR: 1.44, topR: 0.34, h: 1.52, y: 2.38, flutes: 8 },
-      { bottomR: 1.15, topR: 0.26, h: 1.36, y: 3.30, flutes: 7 },
-      { bottomR: 0.84, topR: 0.16, h: 1.18, y: 4.12, flutes: 6 },
-      { bottomR: 0.52, topR: 0.02, h: 0.96, y: 4.86, flutes: 5 },
-    ];
-    const tierGeos = tierSpecs.map((spec, idx) =>
-      this.createPineTierGeometry(spec.bottomR, spec.topR, spec.h, spec.flutes, idx * 1.3)
+    this.starCoreMat = this.track(
+      new THREE.MeshStandardMaterial({
+        color: 0xffe49a,
+        emissive: 0xffb83c,
+        emissiveIntensity: 1.2,
+        metalness: 0.35,
+        roughness: 0.16,
+      })
     );
-    const trunkGeo = this.track(new THREE.CylinderGeometry(0.18, 0.34, 1.35, 10));
-    const starGeo = this.createStarTopperGeometry(0.32, 0.14);
 
-    // 8 Hero Christmas trees in a grand winter crescent (z between -3.4 and -9.4, x between -11.4 and +11.4)
-    const heroTreeConfigs: Array<{ x: number; y: number; z: number; scale: number; rotY: number }> = [
-      { x: -5.6, y: -0.72, z: -4.2, scale: 1.02, rotY: 0.4 },
-      { x: 5.65, y: -0.72, z: -4.3, scale: 1.0, rotY: 1.7 },
-      { x: -8.5, y: -0.66, z: -6.5, scale: 1.28, rotY: 2.3 },
-      { x: 8.6, y: -0.66, z: -6.3, scale: 1.25, rotY: 0.9 },
-      { x: -3.45, y: -0.68, z: -8.9, scale: 1.14, rotY: 3.1 },
-      { x: 3.55, y: -0.68, z: -9.1, scale: 1.18, rotY: 4.2 },
-      { x: -11.3, y: -0.60, z: -3.5, scale: 1.1, rotY: 1.1 },
-      { x: 11.2, y: -0.60, z: -3.7, scale: 1.12, rotY: 2.8 },
+    // Miniature studio-warm glass fairy-light teardrop bulb materials
+    this.fairyBulbWarmMat = this.track(
+      new THREE.MeshStandardMaterial({
+        color: 0xfff0c2,
+        emissive: 0xffda85,
+        emissiveIntensity: 1.65,
+        roughness: 0.12,
+        metalness: 0.05,
+      })
+    );
+    this.fairyBulbAmberMat = this.track(
+      new THREE.MeshStandardMaterial({
+        color: 0xffda94,
+        emissive: 0xffb347,
+        emissiveIntensity: 1.55,
+        roughness: 0.14,
+        metalness: 0.05,
+      })
+    );
+
+    // 2. Build 2 distinct organic Nordmann Spruce tree archetypes (reused cleanly across 8 trees)
+    const archetypes = [
+      this.createNordmannSpruceArchetype(701),
+      this.createNordmannSpruceArchetype(913),
     ];
 
-    // Collect fairy light points & ornament transforms across all 8 hero trees
+    // Sculpted filigree brass Bethlehem star topper shared geometries
+    const starBodyGeo = this.createFacetedBethlehemStarGeometry(0.38, 0.24, 0.095, 0.075);
+    const starRingGeo = this.track(new THREE.TorusGeometry(0.21, 0.016, 10, 32));
+    const starStudGeo = this.track(new THREE.SphereGeometry(0.022, 8, 6));
+    const starCoreGeo = this.track(new THREE.OctahedronGeometry(0.082, 1));
+    const starSpireGeo = this.track(new THREE.ConeGeometry(0.048, 0.19, 10));
+
+    // 8 Hero Christmas trees in a grand winter crescent (z between -3.5 and -9.1, x between -11.3 and +11.2)
+    const heroTreeConfigs: Array<{
+      x: number;
+      y: number;
+      z: number;
+      scale: number;
+      rotY: number;
+      arch: number;
+    }> = [
+      { x: -5.6, y: -0.72, z: -4.2, scale: 1.04, rotY: 0.4, arch: 0 },
+      { x: 5.65, y: -0.72, z: -4.3, scale: 1.02, rotY: 1.7, arch: 1 },
+      { x: -8.5, y: -0.66, z: -6.5, scale: 1.28, rotY: 2.3, arch: 1 },
+      { x: 8.6, y: -0.66, z: -6.3, scale: 1.25, rotY: 0.9, arch: 0 },
+      { x: -3.45, y: -0.68, z: -8.9, scale: 1.15, rotY: 3.1, arch: 0 },
+      { x: 3.55, y: -0.68, z: -9.1, scale: 1.18, rotY: 4.2, arch: 1 },
+      { x: -11.3, y: -0.60, z: -3.5, scale: 1.12, rotY: 1.1, arch: 1 },
+      { x: 11.2, y: -0.60, z: -3.7, scale: 1.14, rotY: 2.8, arch: 0 },
+    ];
+
+    // Batched instance transform buckets across all 8 trees (minimal draw calls, crisp 60fps!)
+    const bulbWarmMatrices: THREE.Matrix4[] = [];
+    const bulbAmberMatrices: THREE.Matrix4[] = [];
     const lightPositions: number[] = [];
     const lightPhases: number[] = [];
     const lightColors: number[] = [];
 
-    const ornamentRedMatrices: THREE.Matrix4[] = [];
-    const ornamentGoldMatrices: THREE.Matrix4[] = [];
-    const ornamentEmeraldMatrices: THREE.Matrix4[] = [];
+    const baubleRubyMatrices: THREE.Matrix4[] = [];
+    const baubleGoldMatrices: THREE.Matrix4[] = [];
+    const baublePearlMatrices: THREE.Matrix4[] = [];
+    const baubleEmeraldMatrices: THREE.Matrix4[] = [];
+    const baubleCapMatrices: THREE.Matrix4[] = [];
+    const pineconeMatrices: THREE.Matrix4[] = [];
 
-    const lightPalette = [
-      new THREE.Color(0xffd778),
-      new THREE.Color(0xfff0c2),
-      new THREE.Color(0xffb552),
-      new THREE.Color(0xffe49e),
-    ];
-
+    const warmCol = new THREE.Color(0xffda85);
+    const amberCol = new THREE.Color(0xffb347);
     const dummy = new THREE.Object3D();
+    const worldPt = new THREE.Vector3();
 
-    heroTreeConfigs.forEach((cfg, tIdx) => {
+    heroTreeConfigs.forEach((cfg) => {
+      const arch = archetypes[cfg.arch];
       const tree = new THREE.Group();
       tree.position.set(cfg.x, cfg.y, cfg.z);
       tree.scale.setScalar(cfg.scale);
       tree.rotation.y = cfg.rotY;
 
-      const trunk = new THREE.Mesh(trunkGeo, trunkMat);
-      trunk.position.y = 0.65;
-      trunk.castShadow = true;
-      trunk.receiveShadow = true;
-      tree.add(trunk);
+      const barkMesh = new THREE.Mesh(arch.barkGeo, trunkMat);
+      barkMesh.castShadow = true;
+      barkMesh.receiveShadow = true;
+      tree.add(barkMesh);
 
-      tierGeos.forEach((geo, idx) => {
-        const tierMesh = new THREE.Mesh(geo, pineMat);
-        tierMesh.position.y = tierSpecs[idx].y;
-        tierMesh.rotation.y = idx * 0.72;
-        tierMesh.castShadow = true;
-        tierMesh.receiveShadow = true;
-        tree.add(tierMesh);
-      });
+      const foliageMesh = new THREE.Mesh(arch.foliageGeo, pineMat);
+      foliageMesh.castShadow = true;
+      foliageMesh.receiveShadow = true;
+      tree.add(foliageMesh);
 
-      // Glowing 3D Golden Star Topper
-      const star = new THREE.Mesh(starGeo, this.starTopperMat);
-      star.position.y = 5.44;
-      star.rotation.y = -cfg.rotY * 0.5;
-      tree.add(star);
-      this.treeTopStars.push(star);
+      const snowMesh = new THREE.Mesh(arch.snowGeo, treeSnowMat);
+      snowMesh.castShadow = false;
+      snowMesh.receiveShadow = true;
+      tree.add(snowMesh);
+
+      const garlandMesh = new THREE.Mesh(arch.garlandGeo, garlandCableMat);
+      tree.add(garlandMesh);
+
+      // Sculpted 3D Filigree Brass Bethlehem Star Topper
+      const starGroup = new THREE.Group();
+      starGroup.position.y = arch.crownY + 0.14;
+      starGroup.rotation.y = -cfg.rotY * 0.45;
+
+      const starSpire = new THREE.Mesh(starSpireGeo, this.starTopperMat);
+      starSpire.position.y = -0.25;
+      starGroup.add(starSpire);
+
+      const starBody = new THREE.Mesh(starBodyGeo, this.starTopperMat);
+      starGroup.add(starBody);
+
+      const starRing = new THREE.Mesh(starRingGeo, this.starTopperMat);
+      starGroup.add(starRing);
+
+      for (let st = 0; st < 8; st++) {
+        const sa = (st / 8) * Math.PI * 2;
+        const stud = new THREE.Mesh(starStudGeo, this.starTopperMat);
+        stud.position.set(Math.cos(sa) * 0.21, Math.sin(sa) * 0.21, 0);
+        starGroup.add(stud);
+      }
+
+      const starCore = new THREE.Mesh(starCoreGeo, this.starCoreMat);
+      starGroup.add(starCore);
+
+      tree.add(starGroup);
+      this.treeTopStars.push(starGroup);
 
       forestGroup.add(tree);
 
-      // Spiraling warm fairy light dots hugging the tree silhouette
-      const bulbsPerTree = 66;
-      const turns = 5.4;
-      for (let b = 0; b < bulbsPerTree; b++) {
-        const frac = b / (bulbsPerTree - 1); // 0 bottom -> 1 top
-        const localY = 0.85 + frac * 4.25;
-        const localR = (1.68 * (1.0 - frac * 0.88) + 0.08) * cfg.scale;
-        const spiralAngle = frac * turns * Math.PI * 2 + tIdx * 1.1;
+      // Compute world transform matrix once for this tree's instanced ornaments, bulbs & pinecones
+      tree.updateMatrix();
+      const treeMat = tree.matrix;
 
-        const wx = cfg.x + Math.cos(spiralAngle) * localR;
-        const wy = cfg.y + localY * cfg.scale;
-        const wz = cfg.z + Math.sin(spiralAngle) * localR;
+      // Miniature glass fairy-light teardrop bulbs hanging along the catenary garlands
+      for (let bi = 0; bi < arch.bulbPoints.length; bi++) {
+        const bp = arch.bulbPoints[bi];
+        worldPt.copy(bp.pos).applyMatrix4(treeMat);
 
-        lightPositions.push(wx, wy, wz);
-        lightPhases.push(rng() * Math.PI * 2);
-
-        const c = lightPalette[Math.floor(rng() * lightPalette.length)];
-        lightColors.push(c.r, c.g, c.b);
-      }
-
-      // Glossy crimson, gold & festive emerald ornaments hanging on outer boughs
-      const ornamentsPerTree = 24;
-      for (let o = 0; o < ornamentsPerTree; o++) {
-        const frac = 0.06 + (o / ornamentsPerTree) * 0.78;
-        const localY = 0.92 + frac * 3.85;
-        const localR = (1.60 * (1.0 - frac * 0.86) + 0.04) * cfg.scale;
-        const angle = o * 2.39996 + tIdx * 1.7; // Golden angle distribution
-
-        const wx = cfg.x + Math.cos(angle) * localR;
-        const wy = cfg.y + localY * cfg.scale;
-        const wz = cfg.z + Math.sin(angle) * localR;
-
-        dummy.position.set(wx, wy, wz);
-        const s = (0.09 + rng() * 0.045) * cfg.scale;
-        dummy.scale.setScalar(s);
-        dummy.rotation.set(0, 0, 0);
+        dummy.position.copy(worldPt);
+        dummy.rotation.set((rng() - 0.5) * 0.25, rng() * Math.PI * 2, (rng() - 0.5) * 0.25);
+        dummy.scale.setScalar(cfg.scale);
         dummy.updateMatrix();
 
-        const pick = o % 5;
-        if (pick === 0 || pick === 3) {
-          ornamentRedMatrices.push(dummy.matrix.clone());
-        } else if (pick === 1 || pick === 4) {
-          ornamentGoldMatrices.push(dummy.matrix.clone());
+        if (bp.warmVariant === 0) {
+          bulbWarmMatrices.push(dummy.matrix.clone());
+          lightColors.push(warmCol.r, warmCol.g, warmCol.b);
         } else {
-          ornamentEmeraldMatrices.push(dummy.matrix.clone());
+          bulbAmberMatrices.push(dummy.matrix.clone());
+          lightColors.push(amberCol.r, amberCol.g, amberCol.b);
         }
+
+        lightPositions.push(worldPt.x, worldPt.y - 0.015 * cfg.scale, worldPt.z);
+        lightPhases.push(rng() * Math.PI * 2);
+      }
+
+      // Hand-blown glass baubles hanging underneath boughs + metallic crown caps & hangers
+      for (let oi = 0; oi < arch.baubleSpots.length; oi++) {
+        const bs = arch.baubleSpots[oi];
+        worldPt.copy(bs.pos).applyMatrix4(treeMat);
+
+        const s = bs.radius * cfg.scale;
+        dummy.position.copy(worldPt);
+        dummy.rotation.set(0, rng() * Math.PI * 2, 0);
+        dummy.scale.setScalar(s);
+        dummy.updateMatrix();
+
+        const m = dummy.matrix.clone();
+        baubleCapMatrices.push(m);
+
+        if (bs.variant === 0) {
+          baubleRubyMatrices.push(m);
+        } else if (bs.variant === 1) {
+          baubleGoldMatrices.push(m);
+        } else if (bs.variant === 2) {
+          baublePearlMatrices.push(m);
+        } else {
+          baubleEmeraldMatrices.push(m);
+        }
+      }
+
+      // Woodland pinecones nestled on the spruce boughs
+      for (let pi = 0; pi < arch.pineconeSpots.length; pi++) {
+        const pc = arch.pineconeSpots[pi];
+        worldPt.copy(pc.pos).applyMatrix4(treeMat);
+
+        dummy.position.copy(worldPt);
+        dummy.rotation.set(pc.tilt, pc.rotY + cfg.rotY, (rng() - 0.5) * 0.25);
+        dummy.scale.setScalar(pc.scale * cfg.scale);
+        dummy.updateMatrix();
+        pineconeMatrices.push(dummy.matrix.clone());
       }
     });
 
-    // Batched glossy ornaments (3 draw calls total across all 8 trees)
-    const orbGeo = this.track(new THREE.SphereGeometry(1, 14, 12));
-    const redOrnMat = this.track(
-      new THREE.MeshPhysicalMaterial({
-        color: 0xc2142b,
-        metalness: 0.48,
-        roughness: 0.14,
-        clearcoat: 1.0,
-        clearcoatRoughness: 0.08,
-      })
-    );
-    const goldOrnMat = this.track(
-      new THREE.MeshPhysicalMaterial({
-        color: 0xf0c154,
-        metalness: 0.9,
-        roughness: 0.16,
-        clearcoat: 0.8,
-      })
-    );
-    const emeraldOrnMat = this.track(
-      new THREE.MeshPhysicalMaterial({
-        color: 0x168052,
-        metalness: 0.55,
-        roughness: 0.18,
-        clearcoat: 0.9,
-      })
-    );
-
-    const addOrnamentBatch = (matrices: THREE.Matrix4[], mat: THREE.Material): void => {
+    const addInstancedBatch = (
+      geo: THREE.BufferGeometry,
+      mat: THREE.Material,
+      matrices: THREE.Matrix4[],
+      castShadow = false
+    ): void => {
       if (matrices.length === 0) return;
-      const inst = this.track(new THREE.InstancedMesh(orbGeo, mat, matrices.length));
+      const inst = this.track(new THREE.InstancedMesh(geo, mat, matrices.length));
       for (let i = 0; i < matrices.length; i++) {
         inst.setMatrixAt(i, matrices[i]);
       }
       inst.instanceMatrix.needsUpdate = true;
+      inst.castShadow = castShadow;
       forestGroup.add(inst);
     };
-    addOrnamentBatch(ornamentRedMatrices, redOrnMat);
-    addOrnamentBatch(ornamentGoldMatrices, goldOrnMat);
-    addOrnamentBatch(ornamentEmeraldMatrices, emeraldOrnMat);
 
-    // Twinkling Tree Fairy Lights Points System
+    // 3. Hand-blown glass baubles (4 luxury physical finishes) + scalloped brass caps & wire hangers
+    const orbGeo = this.track(new THREE.SphereGeometry(1, 18, 14));
+    const capGeo = this.createBaubleCapAndHangerGeometry();
+
+    const rubyBaubleMat = this.track(
+      new THREE.MeshPhysicalMaterial({
+        color: 0xb81228,
+        metalness: 0.78,
+        roughness: 0.16,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.08,
+      })
+    );
+    const goldBaubleMat = this.track(
+      new THREE.MeshPhysicalMaterial({
+        color: 0xe6bc5a,
+        metalness: 0.84,
+        roughness: 0.16,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.08,
+      })
+    );
+    const pearlBaubleMat = this.track(
+      new THREE.MeshPhysicalMaterial({
+        color: 0xd8e2ee,
+        metalness: 0.68,
+        roughness: 0.2,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.08,
+      })
+    );
+    const emeraldBaubleMat = this.track(
+      new THREE.MeshPhysicalMaterial({
+        color: 0x13754a,
+        metalness: 0.76,
+        roughness: 0.16,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.08,
+      })
+    );
+    const baubleCapMat = this.track(
+      new THREE.MeshStandardMaterial({
+        color: 0xe2b859,
+        metalness: 0.9,
+        roughness: 0.22,
+      })
+    );
+
+    addInstancedBatch(orbGeo, rubyBaubleMat, baubleRubyMatrices);
+    addInstancedBatch(orbGeo, goldBaubleMat, baubleGoldMatrices);
+    addInstancedBatch(orbGeo, pearlBaubleMat, baublePearlMatrices);
+    addInstancedBatch(orbGeo, emeraldBaubleMat, baubleEmeraldMatrices);
+    addInstancedBatch(capGeo, baubleCapMat, baubleCapMatrices);
+
+    // 4. Sculpted woodland pinecones
+    const pineconeGeo = this.createPineconeGeometry();
+    const pineconeMat = this.track(
+      new THREE.MeshStandardMaterial({
+        color: 0x5c3a22,
+        roughness: 0.88,
+        metalness: 0.04,
+      })
+    );
+    addInstancedBatch(pineconeGeo, pineconeMat, pineconeMatrices);
+
+    // 5. Miniature sculpted teardrop glass fairy-light bulbs along draped garlands
+    const fairyBulbGeo = this.createFairyBulbGeometry();
+    addInstancedBatch(fairyBulbGeo, this.fairyBulbWarmMat, bulbWarmMatrices);
+    addInstancedBatch(fairyBulbGeo, this.fairyBulbAmberMat, bulbAmberMatrices);
+
+    // Subtle delicate filament sparkle halo centered tightly on each 3D glass bulb
     const tlGeo = this.track(new THREE.BufferGeometry());
     tlGeo.setAttribute('position', new THREE.Float32BufferAttribute(lightPositions, 3));
     tlGeo.setAttribute('aColor', new THREE.Float32BufferAttribute(lightColors, 3));
@@ -1636,7 +2724,7 @@ export class StageEnvironment {
         uniforms: {
           uTime: { value: 0 },
           uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
-          uIntensity: { value: 1.35 },
+          uIntensity: { value: 1.05 },
           uCelebration: { value: 0.0 },
         },
         vertexShader: /* glsl */ `
@@ -1649,14 +2737,14 @@ export class StageEnvironment {
           varying float vTwinkle;
 
           void main() {
-            float speed = mix(2.2, 6.2, uCelebration);
-            float tw = 0.58 + 0.42 * sin(uTime * speed + aPhase);
+            float speed = mix(2.0, 5.4, uCelebration);
+            float tw = 0.62 + 0.38 * sin(uTime * speed + aPhase);
             vTwinkle = tw;
             vColor = aColor;
 
             vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
-            float dist = max(1.0, -mvPos.z);
-            gl_PointSize = clamp((34.0 / dist) * uPixelRatio * (0.78 + 0.42 * tw), 2.5, 16.0);
+            float dist = max(1.2, -mvPos.z);
+            gl_PointSize = clamp((16.5 / dist) * uPixelRatio * (0.82 + 0.32 * tw), 1.8, 8.5);
             gl_Position = projectionMatrix * mvPos;
           }
         `,
@@ -1669,10 +2757,10 @@ export class StageEnvironment {
             vec2 p = gl_PointCoord - 0.5;
             float d = length(p);
             if (d > 0.5) discard;
-            float core = exp(-d * d * 20.0);
-            float halo = smoothstep(0.5, 0.0, d) * 0.55;
-            float alpha = (core + halo) * (0.55 + 0.55 * vTwinkle);
-            gl_FragColor = vec4(vColor * (1.25 + core * 1.1) * uIntensity, clamp(alpha, 0.0, 1.0));
+            float core = exp(-d * d * 24.0);
+            float halo = smoothstep(0.5, 0.0, d) * 0.42;
+            float alpha = (core + halo) * (0.42 + 0.45 * vTwinkle);
+            gl_FragColor = vec4(vColor * (1.05 + core * 0.75) * uIntensity, clamp(alpha, 0.0, 0.9));
           }
         `,
       })
@@ -2224,13 +3312,13 @@ export class StageEnvironment {
           1 - smoothstep(0.32, 0.55, this.tension)
         );
         return {
-          ambientIntensity: THREE.MathUtils.lerp(0.42, 0.58, elfSoft),
-          keyIntensity: THREE.MathUtils.lerp(86, 92, elfSoft),
-          fillIntensity: THREE.MathUtils.lerp(20, 32, elfSoft),
-          rimIntensity: THREE.MathUtils.lerp(1.28, 1.18, elfSoft),
-          upliftIntensity: THREE.MathUtils.lerp(10.0, 11.0, elfSoft),
-          giftSpotIntensity: THREE.MathUtils.lerp(4, 7, elfSoft),
-          envIntensity: THREE.MathUtils.lerp(0.54, 0.68, elfSoft),
+          ambientIntensity: THREE.MathUtils.lerp(0.44, 0.6, elfSoft),
+          keyIntensity: THREE.MathUtils.lerp(88, 94, elfSoft),
+          fillIntensity: THREE.MathUtils.lerp(24, 36, elfSoft),
+          rimIntensity: THREE.MathUtils.lerp(1.36, 1.38, elfSoft),
+          upliftIntensity: THREE.MathUtils.lerp(10.0, 11.5, elfSoft),
+          giftSpotIntensity: THREE.MathUtils.lerp(14, 26, elfSoft),
+          envIntensity: THREE.MathUtils.lerp(0.58, 0.72, elfSoft),
           bloomStrength: THREE.MathUtils.lerp(0.45, 0.43, elfSoft),
           bloomThreshold: 0.91,
           auroraIntensity: THREE.MathUtils.lerp(0.58, 0.92, elfSoft),
@@ -2245,13 +3333,13 @@ export class StageEnvironment {
 
       case 'recovering':
         return {
-          ambientIntensity: 0.58,
-          keyIntensity: 88,
-          fillIntensity: 32,
-          rimIntensity: 1.24,
-          upliftIntensity: 11.5,
-          giftSpotIntensity: 7,
-          envIntensity: 0.7,
+          ambientIntensity: 0.6,
+          keyIntensity: 90,
+          fillIntensity: 36,
+          rimIntensity: 1.38,
+          upliftIntensity: 11.8,
+          giftSpotIntensity: 26,
+          envIntensity: 0.72,
           bloomStrength: 0.45,
           bloomThreshold: 0.91,
           auroraIntensity: 1.25,
@@ -2451,6 +3539,19 @@ export class StageEnvironment {
     }
     this.upliftLight.color.lerp(this.tempColor, lerpRate);
     this.giftSpot.intensity += (mood.giftSpotIntensity - this.giftSpot.intensity) * lerpRate;
+
+    // During derailing/recovering, widen giftSpot gently across the front stage so the
+    // repair elves receive warm studio key lighting alongside crisp cool-blue arctic rim light!
+    const isElfStage = this.phase === 'derailing' || this.phase === 'recovering';
+    const desiredSpotAngle = isElfStage ? Math.PI / 2.75 : Math.PI / 5.4;
+    this.giftSpot.angle += (desiredSpotAngle - this.giftSpot.angle) * lerpRate;
+    this.tempVec.set(
+      GIFT_POS.x,
+      isElfStage ? 1.15 : GIFT_POS.y + 0.55,
+      isElfStage ? 2.15 : GIFT_POS.z
+    );
+    this.giftSpot.target.position.lerp(this.tempVec, lerpRate);
+
     this.scene.environmentIntensity +=
       (mood.envIntensity - this.scene.environmentIntensity) * lerpRate;
     this.fog.density += (mood.fogDensity - this.fog.density) * lerpRate;
@@ -2495,19 +3596,27 @@ export class StageEnvironment {
       (targetCeleb - this.treeLightsMat.uniforms.uCelebration.value) * lerpRate;
     this.treeLightsMat.uniforms.uIntensity.value =
       this.phase === 'photofinish'
-        ? 0.85
+        ? 0.7
         : this.phase === 'derailing'
-          ? 1.1 + derailAlarmPulse * 0.25 + elfPlayfulBlend * 0.22
+          ? 0.92 + derailAlarmPulse * 0.2 + elfPlayfulBlend * 0.16
           : isMagical
-            ? 1.65
-            : 1.32;
+            ? 1.32
+            : 1.05;
+
+    // Restrained warm twinkle on sculpted 3D glass fairy bulbs & crisp brass Bethlehem stars
+    const bulbBase = isMagical ? 1.95 : this.phase === 'photofinish' ? 1.05 : 1.58;
+    this.fairyBulbWarmMat.emissiveIntensity = bulbBase + Math.sin(elapsed * 2.8) * 0.22;
+    this.fairyBulbAmberMat.emissiveIntensity = bulbBase * 0.94 + Math.cos(elapsed * 2.3 + 1.1) * 0.22;
 
     this.starTopperMat.emissiveIntensity =
-      (isMagical ? 2.4 : this.phase === 'photofinish' ? 1.2 : 1.85) +
-      Math.sin(elapsed * 2.4) * 0.25;
+      (isMagical ? 0.52 : this.phase === 'photofinish' ? 0.24 : 0.38) +
+      Math.sin(elapsed * 2.1) * 0.06;
+    this.starCoreMat.emissiveIntensity =
+      (isMagical ? 1.38 : this.phase === 'photofinish' ? 0.85 : 1.15) +
+      Math.sin(elapsed * 2.6) * 0.12;
 
     for (let i = 0; i < this.treeTopStars.length; i++) {
-      this.treeTopStars[i].rotation.y = elapsed * 0.42 + i * 0.8;
+      this.treeTopStars[i].rotation.y = elapsed * 0.32 + i * 0.8;
     }
 
     this.currentGiftHalo += (mood.giftHaloIntensity - this.currentGiftHalo) * lerpRate;
