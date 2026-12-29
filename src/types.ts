@@ -10,12 +10,22 @@ export type AppPhase =
   | 'photofinish'
   | 'derailing'
   | 'recovering'
+  | 'respin_ready'
   | 'celebration'
   | 'gift_ready'
   | 'gift_opening'
   | 'gift_opened';
 
-export type DerailStage = 'none' | 'wobble' | 'rolling' | 'crashed' | 'recovering';
+export type DerailStage =
+  | 'none'
+  | 'wobble'
+  | 'rolling'
+  | 'crashed'
+  | 'elf_peek'
+  | 'elf_inspect'
+  | 'elf_repair'
+  | 'elf_mount'
+  | 'respin_ready';
 
 export interface DerailTransform {
   offsetX: number;
@@ -26,6 +36,9 @@ export interface DerailTransform {
   wobbleIntensity: number; // 0..1
   isDetached: boolean;
   stage: DerailStage;
+  rollDir: 1 | -1;
+  stageProgress: number; // 0..1 within current stage
+  crashPos: { x: number; y: number; z: number };
 }
 
 export type SuspensePreset = 'fast' | 'nailbiter' | 'extreme';

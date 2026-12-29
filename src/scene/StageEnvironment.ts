@@ -111,6 +111,7 @@ export class StageEnvironment {
   // Dynamic mood & animation state
   private phase: AppPhase = 'lobby';
   private tension = 0;
+  private derailElapsed = 0;
   private customSpotlightTarget: THREE.Vector3 | null = null;
   private flashIntensity = 0;
   private readonly flashColor = new THREE.Color(0xffe4a0);
@@ -2217,43 +2218,68 @@ export class StageEnvironment {
           fogDensity: 0.02,
         };
 
-      case 'derailing':
+      case 'derailing': {
+        const elfSoft = Math.max(
+          smoothstep(3.8, 5.1, this.derailElapsed),
+          1 - smoothstep(0.32, 0.55, this.tension)
+        );
         return {
-          ambientIntensity: 0.32,
-          keyIntensity: 82,
-          fillIntensity: 14,
-          rimIntensity: 1.32,
-          upliftIntensity: 9.8,
-          giftSpotIntensity: 4,
-          envIntensity: 0.46,
-          bloomStrength: 0.46,
-          bloomThreshold: 0.9,
-          auroraIntensity: 0.52,
-          beamOpacity: 0.21,
-          beamWidth: 0.88,
-          giftHaloIntensity: 0.18,
-          snowWindMultiplier: 1.65,
-          snowShimmer: 0.38,
-          fogDensity: 0.0155,
+          ambientIntensity: THREE.MathUtils.lerp(0.42, 0.58, elfSoft),
+          keyIntensity: THREE.MathUtils.lerp(86, 92, elfSoft),
+          fillIntensity: THREE.MathUtils.lerp(20, 32, elfSoft),
+          rimIntensity: THREE.MathUtils.lerp(1.28, 1.18, elfSoft),
+          upliftIntensity: THREE.MathUtils.lerp(10.0, 11.0, elfSoft),
+          giftSpotIntensity: THREE.MathUtils.lerp(4, 7, elfSoft),
+          envIntensity: THREE.MathUtils.lerp(0.54, 0.68, elfSoft),
+          bloomStrength: THREE.MathUtils.lerp(0.45, 0.43, elfSoft),
+          bloomThreshold: 0.91,
+          auroraIntensity: THREE.MathUtils.lerp(0.58, 0.92, elfSoft),
+          beamOpacity: THREE.MathUtils.lerp(0.19, 0.14, elfSoft),
+          beamWidth: THREE.MathUtils.lerp(0.86, 0.94, elfSoft),
+          giftHaloIntensity: 0.2,
+          snowWindMultiplier: THREE.MathUtils.lerp(1.55, 1.0, elfSoft),
+          snowShimmer: THREE.MathUtils.lerp(0.38, 0.52, elfSoft),
+          fogDensity: THREE.MathUtils.lerp(0.015, 0.0135, elfSoft),
         };
+      }
 
       case 'recovering':
         return {
-          ambientIntensity: 0.56,
-          keyIntensity: 84,
-          fillIntensity: 28,
-          rimIntensity: 1.28,
+          ambientIntensity: 0.58,
+          keyIntensity: 88,
+          fillIntensity: 32,
+          rimIntensity: 1.24,
           upliftIntensity: 11.5,
           giftSpotIntensity: 7,
-          envIntensity: 0.68,
-          bloomStrength: 0.46,
-          bloomThreshold: 0.9,
+          envIntensity: 0.7,
+          bloomStrength: 0.45,
+          bloomThreshold: 0.91,
           auroraIntensity: 1.25,
-          beamOpacity: 0.16,
-          beamWidth: 0.72,
-          giftHaloIntensity: 0.35,
-          snowWindMultiplier: 1.1,
+          beamOpacity: 0.15,
+          beamWidth: 0.74,
+          giftHaloIntensity: 0.34,
+          snowWindMultiplier: 1.05,
           snowShimmer: 0.85,
+          fogDensity: 0.013,
+        };
+
+      case 'respin_ready':
+        return {
+          ambientIntensity: 0.64,
+          keyIntensity: 90,
+          fillIntensity: 34,
+          rimIntensity: 1.22,
+          upliftIntensity: 11.5,
+          giftSpotIntensity: 8,
+          envIntensity: 0.7,
+          bloomStrength: 0.45,
+          bloomThreshold: 0.91,
+          auroraIntensity: 1.15,
+          beamOpacity: 0.16,
+          beamWidth: 0.78,
+          giftHaloIntensity: 0.34,
+          snowWindMultiplier: 1.0,
+          snowShimmer: 0.66,
           fogDensity: 0.013,
         };
 
@@ -2342,6 +2368,9 @@ export class StageEnvironment {
   public setMood(phase: AppPhase, tension = 0): void {
     if (phase !== this.phase) {
       this.customSpotlightTarget = null;
+      if (phase === 'derailing') {
+        this.derailElapsed = 0;
+      }
     }
     this.phase = phase;
     this.tension = Math.max(0, Math.min(1, tension));
@@ -2364,15 +2393,28 @@ export class StageEnvironment {
     if (this.disposed) return;
 
     const safeDt = Math.min(Math.max(dt, 0.0001), 0.1);
+    if (this.phase === 'derailing') {
+      this.derailElapsed += safeDt;
+    }
     const lerpRate = 1.0 - Math.exp(-3.6 * safeDt);
     const fastLerp = 1.0 - Math.exp(-6.5 * safeDt);
     const mood = this.getMoodTarget();
+
+    // Soften harsh emergency alarm into warm playful theater spotlighting once elves peek/inspect
+    const elfPlayfulBlend =
+      this.phase === 'derailing'
+        ? Math.max(
+            smoothstep(3.8, 5.1, this.derailElapsed),
+            1 - smoothstep(0.32, 0.55, this.tension)
+          )
+        : 0;
+    const alarmWeight = this.phase === 'derailing' ? 1 - elfPlayfulBlend : 0;
 
     // Smoothly track spinSpeed for organic snow vortex & spotlight sweeps
     const absSpin = Math.abs(spinSpeed);
     this.smoothedSpinSpeed += (absSpin - this.smoothedSpinSpeed) * fastLerp;
 
-    // Subtle heartbeat pulse during tension & photofinish, or emergency comedy pulse during derailing
+    // Subtle heartbeat pulse during tension & photofinish, or emergency comedy pulse during early derail
     let heartbeat = 0;
     if (this.phase === 'tension' || this.phase === 'photofinish') {
       const rate = this.phase === 'photofinish' ? 2.45 : 1.4 + this.tension * 0.9;
@@ -2383,22 +2425,27 @@ export class StageEnvironment {
     }
 
     const derailAlarmPulse =
-      this.phase === 'derailing' ? 0.5 + 0.5 * Math.sin(elapsed * 13.5) : 0;
+      this.phase === 'derailing' ? (0.5 + 0.5 * Math.sin(elapsed * 13.5)) * alarmWeight : 0;
 
     // 1. Interpolate stage lighting & bloom smoothly
     this.hemiLight.intensity += (mood.ambientIntensity - this.hemiLight.intensity) * lerpRate;
     this.keySpot.intensity +=
-      (mood.keyIntensity + heartbeat * 14.0 + derailAlarmPulse * 10.0 - this.keySpot.intensity) *
+      (mood.keyIntensity + heartbeat * 14.0 + derailAlarmPulse * 8.0 - this.keySpot.intensity) *
       lerpRate;
     this.fillSpot.intensity += (mood.fillIntensity - this.fillSpot.intensity) * lerpRate;
     this.rimLight.intensity += (mood.rimIntensity - this.rimLight.intensity) * lerpRate;
     this.upliftLight.intensity += (mood.upliftIntensity - this.upliftLight.intensity) * lerpRate;
     if (this.phase === 'derailing') {
-      this.tempColor.setHex(0xff5226).lerp(this.tempColor2.setHex(0xffaa33), derailAlarmPulse);
+      this.tempColor
+        .setHex(0xff5226)
+        .lerp(this.tempColor2.setHex(0xffaa33), derailAlarmPulse)
+        .lerp(this.tempColor2.setHex(0xffcf7a), elfPlayfulBlend);
     } else if (this.phase === 'recovering') {
       this.tempColor
         .setHex(0xffd778)
         .lerp(this.tempColor2.setHex(0x38e29b), 0.35 + 0.25 * Math.sin(elapsed * 4.0));
+    } else if (this.phase === 'respin_ready') {
+      this.tempColor.setHex(0xffd275);
     } else {
       this.tempColor.setHex(0xffb85c);
     }
@@ -2440,7 +2487,8 @@ export class StageEnvironment {
       this.phase === 'celebration' ||
       this.phase === 'gift_opening' ||
       this.phase === 'gift_opened';
-    const isMagical = isCelebratory || this.phase === 'recovering';
+    const isMagical =
+      isCelebratory || this.phase === 'recovering' || this.phase === 'respin_ready';
     const targetCeleb = isMagical ? 1.0 : 0.0;
     this.treeLightsMat.uniforms.uTime.value = elapsed;
     this.treeLightsMat.uniforms.uCelebration.value +=
@@ -2449,13 +2497,13 @@ export class StageEnvironment {
       this.phase === 'photofinish'
         ? 0.85
         : this.phase === 'derailing'
-          ? 0.95 + derailAlarmPulse * 0.3
+          ? 1.1 + derailAlarmPulse * 0.25 + elfPlayfulBlend * 0.22
           : isMagical
-            ? 1.7
+            ? 1.65
             : 1.32;
 
     this.starTopperMat.emissiveIntensity =
-      (isMagical ? 2.5 : this.phase === 'photofinish' ? 1.2 : 1.85) +
+      (isMagical ? 2.4 : this.phase === 'photofinish' ? 1.2 : 1.85) +
       Math.sin(elapsed * 2.4) * 0.25;
 
     for (let i = 0; i < this.treeTopStars.length; i++) {
@@ -2470,26 +2518,42 @@ export class StageEnvironment {
     const stagePulse = isCelebratory
       ? 0.88 + 0.12 * Math.sin(elapsed * 6.0)
       : this.phase === 'derailing'
-        ? 0.55 + derailAlarmPulse * 0.4
-        : this.phase === 'recovering'
-          ? 0.78 + 0.16 * Math.sin(elapsed * 4.5)
+        ? 0.62 + derailAlarmPulse * 0.32
+        : this.phase === 'recovering' || this.phase === 'respin_ready'
+          ? 0.78 + 0.14 * Math.sin(elapsed * 3.6)
           : this.phase === 'photofinish'
             ? 0.42 + heartbeat * 0.35
             : 0.68 + 0.08 * Math.sin(elapsed * 1.8);
     this.stageRimGlowMat.opacity = stagePulse;
     if (this.phase === 'derailing') {
-      this.stageRimGlowMat.color.setHex(derailAlarmPulse > 0.5 ? 0xff5a2c : 0xffad3b);
+      this.stageRimGlowMat.color
+        .setHex(derailAlarmPulse > 0.35 ? 0xff6230 : 0xffb344)
+        .lerp(this.tempColor2.setHex(0xffd67a), elfPlayfulBlend);
     } else if (this.phase === 'recovering') {
       this.stageRimGlowMat.color.setHex(0x7af0be).lerp(this.tempColor2.setHex(0xffde85), 0.55);
+    } else if (this.phase === 'respin_ready') {
+      this.stageRimGlowMat.color.setHex(0xffe082);
     } else {
       this.stageRimGlowMat.color.setHex(0xffcf70);
     }
 
-    const bulbScale = isCelebratory ? 2.25 : this.phase === 'photofinish' ? 1.15 : 1.75;
+    const bulbScale = isCelebratory
+      ? 2.25
+      : this.phase === 'respin_ready'
+        ? 2.05
+        : this.phase === 'photofinish'
+          ? 1.15
+          : 1.75;
     if (this.phase === 'derailing') {
-      const alarmHex = derailAlarmPulse > 0.5 ? 0xff5a2e : 0xffae38;
-      this.stepBulbMat.color.setHex(alarmHex).multiplyScalar(1.4 + derailAlarmPulse * 0.7);
-      this.garlandBulbMat.color.setHex(alarmHex).multiplyScalar(1.35 + derailAlarmPulse * 0.65);
+      const alarmHex = derailAlarmPulse > 0.35 ? 0xff6230 : 0xffb344;
+      this.stepBulbMat.color
+        .setHex(alarmHex)
+        .lerp(this.tempColor2.setHex(0xffd986), elfPlayfulBlend)
+        .multiplyScalar(1.55 + derailAlarmPulse * 0.5 + elfPlayfulBlend * 0.25);
+      this.garlandBulbMat.color
+        .setHex(alarmHex)
+        .lerp(this.tempColor2.setHex(0xffdc8e), elfPlayfulBlend)
+        .multiplyScalar(1.5 + derailAlarmPulse * 0.45 + elfPlayfulBlend * 0.3);
     } else if (this.phase === 'recovering') {
       const recMix = 0.5 + 0.5 * Math.sin(elapsed * 4.2);
       this.stepBulbMat.color
@@ -2521,7 +2585,7 @@ export class StageEnvironment {
     }
 
     // 6. Animate 4 sweeping volumetric spotlights
-    this.updateVolumetricSpotlights(safeDt, elapsed, mood, heartbeat);
+    this.updateVolumetricSpotlights(safeDt, elapsed, mood, heartbeat, elfPlayfulBlend);
 
     // 7. Advance falling snow & spin-modulated vortex smoothly
     const fallRate = 0.82 * mood.snowWindMultiplier + Math.min(this.smoothedSpinSpeed, 14) * 0.085;
@@ -2546,11 +2610,14 @@ export class StageEnvironment {
     dt: number,
     elapsed: number,
     mood: MoodTarget,
-    heartbeat: number
+    heartbeat: number,
+    elfPlayfulBlend: number
   ): void {
     const beamLerp = 1.0 - Math.exp(-4.0 * dt);
     const targetLerp =
-      this.phase === 'derailing' ? 1.0 - Math.exp(-10.5 * dt) : 1.0 - Math.exp(-4.8 * dt);
+      this.phase === 'derailing' && elfPlayfulBlend < 0.5
+        ? 1.0 - Math.exp(-10.5 * dt)
+        : 1.0 - Math.exp(-4.8 * dt);
 
     this.currentBeamOpacity += (mood.beamOpacity - this.currentBeamOpacity) * beamLerp;
     this.currentBeamWidth += (mood.beamWidth - this.currentBeamWidth) * beamLerp;
@@ -2560,8 +2627,10 @@ export class StageEnvironment {
     const giftWarmGold = 0xffd578;
     const derailCrimson = 0xff5226;
     const derailAmber = 0xffaa33;
+    const elfPlayfulGold = 0xffe29c;
     const recoverGold = 0xffdf88;
     const recoverEmerald = 0x34e89a;
+    const respinProudGold = 0xffe394;
 
     for (let i = 0; i < this.spotlights.length; i++) {
       const rig = this.spotlights[i];
@@ -2571,8 +2640,9 @@ export class StageEnvironment {
       if (this.customSpotlightTarget) {
         this.tempVec.copy(this.customSpotlightTarget);
         if (this.phase === 'derailing') {
-          this.tempVec.x += Math.sin(elapsed * 11.2 + p * 1.9) * 0.85;
-          this.tempVec.y += Math.cos(elapsed * 9.7 + p * 2.3) * 0.65;
+          const jitterAmp = 1 - elfPlayfulBlend;
+          this.tempVec.x += Math.sin(elapsed * 11.2 + p * 1.9) * 0.85 * jitterAmp;
+          this.tempVec.y += Math.cos(elapsed * 9.7 + p * 2.3) * 0.65 * jitterAmp;
         }
       } else if (this.phase === 'lobby') {
         const sweepX = Math.sin(elapsed * 0.34 + p) * 3.8;
@@ -2597,15 +2667,18 @@ export class StageEnvironment {
           POINTER_WORLD_POS.z
         );
       } else if (this.phase === 'derailing') {
-        // Rapid erratic emergency-comedy searchlight sweeps across the runaway stage
+        // Rapid erratic emergency-comedy sweeps initially, softening into playful theater framing for elves
+        const panicScale = 1 - elfPlayfulBlend * 0.65;
         const panicX =
-          Math.sin(elapsed * 4.6 + p * 1.3) * 5.4 +
-          Math.cos(elapsed * 11.4 + p * 2.7) * 1.45;
+          Math.sin(elapsed * (4.6 - elfPlayfulBlend * 3.1) + p * 1.3) * (5.2 * panicScale + 1.2) +
+          Math.cos(elapsed * 11.4 + p * 2.7) * 1.45 * (1 - elfPlayfulBlend);
         const panicY =
-          3.4 +
-          Math.cos(elapsed * 5.3 + p * 1.7) * 2.4 +
-          Math.sin(elapsed * 13.1 + p) * 0.75;
-        const panicZ = 0.8 + Math.sin(elapsed * 3.9 + p * 2.1) * 2.2;
+          THREE.MathUtils.lerp(3.4, 2.2, elfPlayfulBlend) +
+          Math.cos(elapsed * (5.3 - elfPlayfulBlend * 3.6) + p * 1.7) * (2.2 * panicScale) +
+          Math.sin(elapsed * 13.1 + p) * 0.75 * (1 - elfPlayfulBlend);
+        const panicZ =
+          THREE.MathUtils.lerp(0.8, 1.5, elfPlayfulBlend) +
+          Math.sin(elapsed * 3.2 + p * 2.1) * (2.0 * panicScale);
         this.tempVec.set(panicX, Math.max(0.6, panicY), panicZ);
       } else if (this.phase === 'recovering') {
         // Magical festive recovery beams converging warmly back onto WHEEL_CENTER
@@ -2614,6 +2687,15 @@ export class StageEnvironment {
           WHEEL_CENTER.x + Math.cos(elapsed * 2.2 + p) * swirlR,
           WHEEL_CENTER.y + 0.15 + Math.sin(elapsed * 2.6 + p) * 0.35,
           WHEEL_CENTER.z + Math.sin(elapsed * 2.2 + p) * swirlR
+        );
+      } else if (this.phase === 'respin_ready') {
+        // Proud golden festive spotlights framed squarely on the freshly repaired wheel
+        const breatheX = Math.sin(elapsed * 0.65 + p) * 0.55;
+        const breatheY = Math.cos(elapsed * 0.55 + p) * 0.4;
+        this.tempVec.set(
+          WHEEL_CENTER.x + breatheX,
+          WHEEL_CENTER.y + breatheY,
+          WHEEL_CENTER.z + 0.15
         );
       } else if (this.phase === 'celebration') {
         // Jubilant golden beams fanning skyward across wheel & fireworks sky
@@ -2642,7 +2724,8 @@ export class StageEnvironment {
         const alarmMix = 0.5 + 0.5 * Math.sin(elapsed * 12.0 + p * 1.5);
         this.tempColor
           .setHex(derailCrimson)
-          .lerp(this.tempColor2.setHex(derailAmber), alarmMix);
+          .lerp(this.tempColor2.setHex(derailAmber), alarmMix)
+          .lerp(this.tempColor2.setHex(elfPlayfulGold), elfPlayfulBlend);
       } else if (this.phase === 'recovering') {
         const isEmeraldBeam = i % 2 === 1;
         const magicBlend = 0.5 + 0.5 * Math.sin(elapsed * 2.4 + p);
@@ -2652,6 +2735,8 @@ export class StageEnvironment {
             this.tempColor2.setHex(isEmeraldBeam ? recoverGold : recoverEmerald),
             magicBlend * 0.35
           );
+      } else if (this.phase === 'respin_ready') {
+        this.tempColor.setHex(respinProudGold).lerp(rig.baseColor, 0.2);
       } else if (this.phase === 'celebration') {
         this.tempColor.setHex(celebrationGold).lerp(rig.baseColor, 0.25);
       } else if (this.phase === 'tension' || this.phase === 'photofinish') {
@@ -2669,19 +2754,22 @@ export class StageEnvironment {
         this.tempColor.copy(rig.baseColor);
       }
 
-      const colorLerp = this.phase === 'derailing' ? 1.0 - Math.exp(-9.0 * dt) : beamLerp;
+      const colorLerp =
+        this.phase === 'derailing' && elfPlayfulBlend < 0.5 ? 1.0 - Math.exp(-9.0 * dt) : beamLerp;
       rig.beamMat.uniforms.uColor.value.lerp(this.tempColor, colorLerp);
       rig.beamMat.uniforms.uTime.value = elapsed;
       const pulseBoost =
         this.phase === 'derailing'
-          ? Math.sin(elapsed * 14.0 + p) * 0.045
+          ? Math.sin(elapsed * 14.0 + p) * 0.04 * (1 - elfPlayfulBlend)
           : this.phase === 'recovering'
             ? Math.sin(elapsed * 4.2 + p) * 0.025
-            : this.phase === 'tension' || this.phase === 'photofinish'
-              ? heartbeat * 0.015
-              : this.phase === 'celebration'
-                ? Math.sin(elapsed * 3.8 + p) * 0.02
-                : 0;
+            : this.phase === 'respin_ready'
+              ? Math.sin(elapsed * 2.2 + p) * 0.015
+              : this.phase === 'tension' || this.phase === 'photofinish'
+                ? heartbeat * 0.015
+                : this.phase === 'celebration'
+                  ? Math.sin(elapsed * 3.8 + p) * 0.02
+                  : 0;
       rig.beamMat.uniforms.uOpacity.value = Math.max(0.02, this.currentBeamOpacity + pulseBoost);
 
       rig.lensMat.color.copy(rig.beamMat.uniforms.uColor.value);

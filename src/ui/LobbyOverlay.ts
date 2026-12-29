@@ -18,6 +18,7 @@ export interface LobbyOverlayCallbacks {
   onPresetChange(preset: SuspensePreset): void;
   onGiftLabelChange(label: string): void;
   onStartSpin(): void;
+  onStartRespin(): void;
   onOpenGift(): void;
   onNextRound(removeWinner: boolean): void;
   onEditNames(): void;
@@ -152,12 +153,14 @@ export class LobbyOverlay {
   private readonly countdownEyebrowEl: HTMLSpanElement;
   private readonly countdownTextEl: HTMLDivElement;
 
-  // Comedic derailment & recovery banner
+  // Comedic derailment & elf rescue banner
   private readonly derailCardEl: HTMLElement;
   private readonly derailDotEl: HTMLSpanElement;
   private readonly derailEyebrowEl: HTMLSpanElement;
   private readonly derailTitleEl: HTMLHeadingElement;
   private readonly derailSubEl: HTMLParagraphElement;
+  private readonly derailActionsEl: HTMLDivElement;
+  private readonly startRespinBtn: HTMLButtonElement;
 
   // Celebration & gift card elements
   private readonly celebrationEl: HTMLElement;
@@ -740,9 +743,21 @@ export class LobbyOverlay {
 
     this.derailSubEl = document.createElement('p');
     this.derailSubEl.className = 'kr-derail-sub';
-    this.derailSubEl.textContent =
-      'Even terug op de as zetten voor een automatische herdraai...';
+    this.derailSubEl.textContent = 'Even kijken wat er gebeurd is...';
     this.derailCardEl.appendChild(this.derailSubEl);
+
+    this.derailActionsEl = document.createElement('div');
+    this.derailActionsEl.className = 'kr-derail-actions is-hidden';
+
+    this.startRespinBtn = document.createElement('button');
+    this.startRespinBtn.type = 'button';
+    this.startRespinBtn.className = 'kr-btn kr-btn-gift-cta kr-respin-cta';
+    this.startRespinBtn.textContent = 'HERDRAAI STARTEN (SPATIE)';
+    this.startRespinBtn.addEventListener('click', () => {
+      this.callbacks.onStartRespin();
+    });
+    this.derailActionsEl.appendChild(this.startRespinBtn);
+    this.derailCardEl.appendChild(this.derailActionsEl);
 
     this.root.appendChild(this.derailCardEl);
 
@@ -922,7 +937,11 @@ export class LobbyOverlay {
       this.clearFlipFlash();
     }
 
-    if (phase !== 'derailing' && phase !== 'recovering') {
+    if (
+      phase !== 'derailing' &&
+      phase !== 'recovering' &&
+      phase !== 'respin_ready'
+    ) {
       this.setDerailState('none');
     }
 
@@ -962,17 +981,18 @@ export class LobbyOverlay {
     this.toggleNamesBtn.classList.add('is-hidden');
     this.syncDockVisibility();
 
-    // Comedic Derailment & Recovery phases
-    if (phase === 'derailing' || phase === 'recovering') {
+    // Comedic Derailment, Elf Rescue & Pause-for-Space Respin Ready phases
+    if (
+      phase === 'derailing' ||
+      phase === 'recovering' ||
+      phase === 'respin_ready'
+    ) {
       this.celebrationEl.classList.add('is-hidden');
+      this.spinHudEl.classList.add('is-hidden');
       this.spinHudEl.classList.remove('is-photofinish', 'is-tension');
-      if (phase === 'derailing' && this.derailStage === 'wobble') {
-        this.spinCaptionEl.textContent = 'Wacht... er trilt iets?!';
-        this.tickerWrapEl.classList.add('is-hidden');
-        this.spinHudEl.classList.remove('is-hidden');
-      } else {
-        this.spinHudEl.classList.add('is-hidden');
-        this.tickerWrapEl.classList.add('is-hidden');
+      this.tickerWrapEl.classList.add('is-hidden');
+      if (phase === 'respin_ready') {
+        this.setDerailState('respin_ready');
       }
       return;
     }
@@ -1035,40 +1055,78 @@ export class LobbyOverlay {
   public setDerailState(stage: DerailStage): void {
     this.derailStage = stage;
 
+    this.derailCardEl.classList.remove(
+      'is-recovering',
+      'is-elf-active',
+      'is-respin-ready'
+    );
+    this.derailActionsEl.classList.add('is-hidden');
+
     if (stage === 'none') {
       this.derailCardEl.classList.add('is-hidden');
-      this.derailCardEl.classList.remove('is-recovering');
       return;
     }
 
-    if (stage === 'wobble') {
-      this.derailCardEl.classList.add('is-hidden');
-      this.derailCardEl.classList.remove('is-recovering');
-      this.spinCaptionEl.textContent = 'Wacht... er trilt iets?!';
-      this.tickerWrapEl.classList.add('is-hidden');
-      this.spinHudEl.classList.remove('is-hidden');
-      return;
-    }
-
-    // Hide live pointer ticker cleanly once the wheel detaches or recovers
+    // Hide live pointer ticker cleanly during all derailment, elf rescue, and respin_ready stages
     this.spinHudEl.classList.add('is-hidden');
     this.tickerWrapEl.classList.add('is-hidden');
+    this.derailCardEl.classList.remove('is-hidden');
 
-    if (stage === 'rolling' || stage === 'crashed') {
-      this.derailCardEl.classList.remove('is-recovering', 'is-hidden');
-      this.derailEyebrowEl.textContent = 'OEPS · RAD ONTSPOORD';
-      this.derailTitleEl.textContent = 'Het rad is van de houder gerold!';
-      this.derailSubEl.textContent =
-        'Even terug op de as zetten voor een automatische herdraai...';
+    if (stage === 'wobble') {
+      this.derailEyebrowEl.textContent = 'OEPS';
+      this.derailTitleEl.textContent = 'Wacht... er trilt iets?!';
+      this.derailSubEl.textContent = 'De as van het kerstrad lijkt los te komen...';
       return;
     }
 
-    if (stage === 'recovering') {
+    if (stage === 'rolling' || stage === 'crashed') {
+      this.derailEyebrowEl.textContent = 'OEPS · RAD ONTSPOORD';
+      this.derailTitleEl.textContent = 'Het rad is van de houder gerold!';
+      this.derailSubEl.textContent = 'Even kijken wat er gebeurd is...';
+      return;
+    }
+
+    if (stage === 'elf_peek') {
+      this.derailCardEl.classList.add('is-elf-active');
+      this.derailEyebrowEl.textContent = 'HULP ONDERWEG';
+      this.derailTitleEl.textContent = 'De kerstelfjes komen piepen!';
+      this.derailSubEl.textContent =
+        'Ze kijken voorzichtig wat er mis is met het rad...';
+      return;
+    }
+
+    if (stage === 'elf_inspect') {
+      this.derailCardEl.classList.add('is-elf-active');
+      this.derailEyebrowEl.textContent = 'ELF-INSPECTIE';
+      this.derailTitleEl.textContent = 'Inspecteren en overleggen...';
+      this.derailSubEl.textContent =
+        'De technische kerstdienst bespreekt het herstelplan!';
+      return;
+    }
+
+    if (stage === 'elf_repair') {
       this.derailCardEl.classList.add('is-recovering');
-      this.derailCardEl.classList.remove('is-hidden');
-      this.derailEyebrowEl.textContent = 'HERDRAAI KOMT ERAAN';
-      this.derailTitleEl.textContent = 'Terug op de houder!';
-      this.derailSubEl.textContent = 'Automatische herdraai start meteen...';
+      this.derailEyebrowEl.textContent = 'ELF-WERKPLAATS';
+      this.derailTitleEl.textContent = 'De elfjes maken het rad terug!';
+      this.derailSubEl.textContent =
+        'Even hameren, aanschroeven en de as nakijken...';
+      return;
+    }
+
+    if (stage === 'elf_mount') {
+      this.derailCardEl.classList.add('is-recovering');
+      this.derailEyebrowEl.textContent = 'SAMEN TILLEN';
+      this.derailTitleEl.textContent = 'Het rad wordt terug opgehangen!';
+      this.derailSubEl.textContent = 'Een, twee, drie... hup op de houder!';
+      return;
+    }
+
+    if (stage === 'respin_ready') {
+      this.derailCardEl.classList.add('is-respin-ready');
+      this.derailEyebrowEl.textContent = 'GEREPAREERD DOOR DE KERSTELFJES';
+      this.derailTitleEl.textContent = 'Het rad hangt weer stevig vast!';
+      this.derailSubEl.textContent = 'Druk op Spatie om opnieuw te draaien';
+      this.derailActionsEl.classList.remove('is-hidden');
     }
   }
 

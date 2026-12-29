@@ -559,6 +559,67 @@ export class SpecialEffects {
   }
 
   /**
+   * Emits a joyful burst of golden & bright cyan workshop repair sparks and cartoon twinkle stars
+   * whenever the Christmas elves hammer or crank the wrench on the wheel.
+   */
+  emitRepairSparks(worldPos: THREE.Vector3): void {
+    const sparkCount = 26;
+    for (let i = 0; i < sparkCount; i++) {
+      const theta = Math.random() * Math.PI * 2;
+      const upSpeed = 1.6 + Math.random() * 3.8;
+      const radialSpeed = 1.4 + Math.random() * 3.4;
+      const isCyan = i % 3 === 0;
+
+      if (isCyan) {
+        // Bright festive ice-cyan electric twinkle spark
+        this.tmpColor.setRGB(0.48 + Math.random() * 0.32, 0.94 + Math.random() * 0.06, 1.0);
+      } else {
+        // Radiant champagne-gold hammer spark
+        this.tmpColor.setRGB(1.0, 0.82 + Math.random() * 0.16, 0.22 + Math.random() * 0.38);
+      }
+
+      this.spawnParticle(
+        worldPos.x + (Math.random() - 0.5) * 0.45,
+        worldPos.y + (Math.random() - 0.5) * 0.35,
+        worldPos.z + (Math.random() - 0.5) * 0.45,
+        Math.cos(theta) * radialSpeed,
+        upSpeed,
+        Math.sin(theta) * radialSpeed,
+        this.tmpColor,
+        0.32 + Math.random() * 0.26,
+        0.36 + Math.random() * 0.42,
+        6.2,
+        1.65,
+        24 + Math.random() * 14,
+        0
+      );
+    }
+
+    // Extra crisp bright cartoon star glints hovering briefly around the impact spot
+    const starCount = 8;
+    for (let i = 0; i < starCount; i++) {
+      const angle = (i / starCount) * Math.PI * 2 + Math.random() * 0.3;
+      const r = 0.25 + Math.random() * 0.45;
+      this.tmpColor.setRGB(1.0, 0.96, 0.78);
+      this.spawnParticle(
+        worldPos.x + Math.cos(angle) * r,
+        worldPos.y + 0.15 + Math.random() * 0.4,
+        worldPos.z + Math.sin(angle) * r,
+        Math.cos(angle) * 0.9,
+        1.2 + Math.random() * 1.1,
+        Math.sin(angle) * 0.9,
+        this.tmpColor,
+        0.56 + Math.random() * 0.22,
+        0.38 + Math.random() * 0.25,
+        1.2,
+        2.8,
+        32,
+        0
+      );
+    }
+  }
+
+  /**
    * Triggers a festive fountain burst of tumbling 3D metallic confetti & ribbon rectangles.
    */
   startConfettiBurst(origin?: THREE.Vector3, count = 260): void {

@@ -137,8 +137,10 @@ export class ChristmasWheel {
 
   // Derailment gimbal state
   private derailStage: DerailStage = 'none';
+  private derailStageProgress = 0;
   private isDetached = false;
   private wobbleIntensity = 0;
+  private repairJoltFlash = 0;
 
   // Tracked disposables
   private readonly trackedGeometries: THREE.BufferGeometry[] = [];
@@ -428,7 +430,7 @@ export class ChristmasWheel {
    * Pass `null` or `stage === 'none'` to lock the wheel cleanly back onto WHEEL_CENTER.
    */
   public setDerailTransform(transform: DerailTransform | null): void {
-    if (!transform || transform.stage === 'none') {
+    if (!transform || transform.stage === 'none' || transform.stage === 'respin_ready') {
       this.wheelDetachGroup.position.set(WHEEL_CENTER.x, WHEEL_CENTER.y, WHEEL_CENTER.z);
       this.wheelDetachGroup.rotation.set(0, 0, 0);
       if (this.isDetached) {
@@ -436,7 +438,8 @@ export class ChristmasWheel {
       }
       this.isDetached = false;
       this.wobbleIntensity = 0;
-      this.derailStage = 'none';
+      this.derailStage = transform ? transform.stage : 'none';
+      this.derailStageProgress = transform ? THREE.MathUtils.clamp(transform.stageProgress ?? 0, 0, 1) : 0;
       return;
     }
 
@@ -449,6 +452,7 @@ export class ChristmasWheel {
     this.wheelDetachGroup.rotation.set(transform.tiltX, transform.tiltY, 0);
 
     this.derailStage = transform.stage;
+    this.derailStageProgress = THREE.MathUtils.clamp(transform.stageProgress ?? 0, 0, 1);
     this.wobbleIntensity = THREE.MathUtils.clamp(transform.wobbleIntensity, 0, 1);
     this.isDetached = transform.isDetached;
 
@@ -463,14 +467,25 @@ export class ChristmasWheel {
   }
 
   /**
+   * Triggers a crisp golden flash across the central hub and marquee bulbs
+   * whenever an elf hammers the fallen wheel during `'elf_repair'`.
+   */
+  public triggerRepairJolt(): void {
+    this.repairJoltFlash = 1.0;
+  }
+
+  /**
    * Sets the active app phase and suspense tension factor (0..1) to drive
    * marquee light-show patterns, hub halo energy, and pointer emphasis.
    */
   public setPhase(phase: AppPhase, tension = 0): void {
     this.currentPhase = phase;
     this.currentTension = THREE.MathUtils.clamp(tension, 0, 1);
-    if (phase === 'lobby') {
+    if (phase === 'lobby' || phase === 'respin_ready') {
       this.wasFlapperInContact = false;
+    }
+    if (phase === 'lobby') {
+      this.repairJoltFlash = 0;
     }
   }
 
@@ -1586,16 +1601,60 @@ export class ChristmasWheel {
         }
 
         case 'recovering': {
+          if (this.derailStage === 'elf_repair') {
+            // Bulbs gradually recover from glitching amber/crimson back into steady warm gold
+            // as stageProgress advances 0 -> 1, flaring brightly on each elf hammer jolt.
+            const progress = this.derailStageProgress;
+            const bulbOrder = ((i * 7) % BULB_COUNT) / BULB_COUNT;
+            const bulbRestored = THREE.MathUtils.smoothstep(progress, bulbOrder * 0.72, bulbOrder * 0.72 + 0.28);
+
+            const fastNoise = Math.sin(elapsed * (18 + (i % 7) * 5.1) + i * 2.71);
+            const isShorted = fastNoise < -0.52 && bulbRestored < 0.75;
+            const glitchIntensity = isShorted ? 0.1 : 0.65 + Math.max(0, fastNoise) * 1.45;
+            const steadyGlow = 1.25 + 0.35 * Math.sin(elapsed * 4.2 + i * 0.4);
+
+            this.tempColorA
+              .setHex(fastNoise > 0.2 ? amberHot : festiveCrimson)
+              .lerp(this.tempColorB.setHex(warmGold), bulbRestored);
+            this.tempColorA.lerp(
+              this.tempColorB.setHex(warmIvory),
+              Math.min(1, this.repairJoltFlash * 0.75 + bulbRestored * 0.22)
+            );
+
+            mat.emissive.copy(this.tempColorA);
+            mat.color.copy(this.tempColorA);
+            mat.emissiveIntensity =
+              THREE.MathUtils.lerp(glitchIntensity, steadyGlow, bulbRestored) +
+              this.repairJoltFlash * 1.55;
+            break;
+          }
+
           // Shimmering champagne-gold & emerald magical wave racing smoothly around the rim
           const magicWave = 0.5 + 0.5 * Math.sin(elapsed * 9.6 - i * (TWO_PI / 10));
           const shimmer = 0.5 + 0.5 * Math.cos(elapsed * 14.5 + i * 1.15);
           this.tempColorA
             .setHex(festiveEmerald)
             .lerp(this.tempColorB.setHex(warmGold), magicWave);
-          this.tempColorA.lerp(this.tempColorB.setHex(warmIvory), Math.pow(magicWave, 3) * 0.5);
+          this.tempColorA.lerp(
+            this.tempColorB.setHex(warmIvory),
+            Math.min(1, Math.pow(magicWave, 3) * 0.5 + this.repairJoltFlash * 0.6)
+          );
           mat.emissive.copy(this.tempColorA);
           mat.color.copy(this.tempColorA);
-          mat.emissiveIntensity = 0.85 + magicWave * 1.55 + shimmer * 0.45;
+          mat.emissiveIntensity = 0.85 + magicWave * 1.55 + shimmer * 0.45 + this.repairJoltFlash * 1.2;
+          break;
+        }
+
+        case 'respin_ready': {
+          // Bright, confident, sparkling champagne-gold festive wave celebrating the repaired wheel
+          const galaWave = 0.5 + 0.5 * Math.sin(elapsed * 5.4 - i * (TWO_PI / 10));
+          const sparkle = Math.pow(0.5 + 0.5 * Math.sin(elapsed * 9.2 + i * 1.85), 2.4);
+          this.tempColorA
+            .setHex(warmGold)
+            .lerp(this.tempColorB.setHex(warmIvory), 0.28 + galaWave * 0.32 + sparkle * 0.4);
+          mat.emissive.copy(this.tempColorA);
+          mat.color.copy(this.tempColorA);
+          mat.emissiveIntensity = 1.15 + galaWave * 0.85 + sparkle * 0.8;
           break;
         }
 
@@ -2369,6 +2428,7 @@ export class ChristmasWheel {
 
   private updateHubAndCrownGlow(elapsed: number, dt: number): void {
     this.flapperImpactGlow = Math.max(0, this.flapperImpactGlow - dt * 5.2);
+    this.repairJoltFlash = Math.max(0, this.repairJoltFlash - dt * 4.6);
 
     const breathe = 0.5 + 0.5 * Math.sin(elapsed * 3.1);
     const celebrationBoost =
@@ -2382,7 +2442,7 @@ export class ChristmasWheel {
     if (this.currentPhase === 'derailing') {
       const glitchFlicker = 0.5 + 0.5 * Math.sin(elapsed * 29.0);
       this.hubHaloMaterial.emissive.setHex(0xff5226);
-      this.hubHaloMaterial.emissiveIntensity = 0.55 + glitchFlicker * 1.75;
+      this.hubHaloMaterial.emissiveIntensity = 0.55 + glitchFlicker * 1.75 + this.repairJoltFlash * 1.6;
       this.crownJewelMaterial.emissive.setHex(0xff6b2b);
       this.crownJewelMaterial.emissiveIntensity = 0.9 + glitchFlicker * 1.4;
       this.flapperGlowMaterial.emissiveIntensity = 0.7 + this.flapperImpactGlow * 1.3;
@@ -2390,12 +2450,43 @@ export class ChristmasWheel {
     }
 
     if (this.currentPhase === 'recovering') {
+      if (this.derailStage === 'elf_repair') {
+        // Gradually restore hub halo from sputtering amber to steady golden warmth + hammer jolt flare
+        const p = this.derailStageProgress;
+        const flicker = (1 - p) * (0.5 + 0.5 * Math.sin(elapsed * 24.0));
+        this.hubHaloMaterial.emissive
+          .setHex(0xff7a2e)
+          .lerp(this.tempColorA.setHex(0xffd26a), p)
+          .lerp(this.tempColorB.setHex(0xfff4cf), this.repairJoltFlash * 0.75);
+        this.hubHaloMaterial.emissiveIntensity =
+          0.95 + p * 0.75 + flicker * 0.8 + this.repairJoltFlash * 1.85;
+        this.crownJewelMaterial.emissive.setHex(0xffca5c);
+        this.crownJewelMaterial.emissiveIntensity = 1.25 + p * 0.55 + this.repairJoltFlash * 1.2;
+        this.flapperGlowMaterial.emissiveIntensity = 0.85 + p * 0.35 + this.repairJoltFlash * 0.6;
+        return;
+      }
+
       const magicPulse = 0.5 + 0.5 * Math.sin(elapsed * 7.5);
-      this.hubHaloMaterial.emissive.setHex(0x63f0aa).lerp(this.tempColorA.setHex(0xffd26a), magicPulse);
-      this.hubHaloMaterial.emissiveIntensity = 1.4 + magicPulse * 1.1;
+      this.hubHaloMaterial.emissive
+        .setHex(0x63f0aa)
+        .lerp(this.tempColorA.setHex(0xffd26a), magicPulse)
+        .lerp(this.tempColorB.setHex(0xfff4cf), this.repairJoltFlash * 0.65);
+      this.hubHaloMaterial.emissiveIntensity = 1.4 + magicPulse * 1.1 + this.repairJoltFlash * 1.4;
       this.crownJewelMaterial.emissive.setHex(0xffd26a);
       this.crownJewelMaterial.emissiveIntensity = 1.65 + magicPulse * 0.75;
       this.flapperGlowMaterial.emissiveIntensity = 1.0 + magicPulse * 0.55;
+      return;
+    }
+
+    if (this.currentPhase === 'respin_ready') {
+      const proudPulse = 0.5 + 0.5 * Math.sin(elapsed * 4.4);
+      this.hubHaloMaterial.emissive
+        .setHex(0xffc95c)
+        .lerp(this.tempColorA.setHex(0xfff2c6), proudPulse * 0.45);
+      this.hubHaloMaterial.emissiveIntensity = 1.45 + proudPulse * 0.75;
+      this.crownJewelMaterial.emissive.setHex(0xffe18a);
+      this.crownJewelMaterial.emissiveIntensity = 1.7 + proudPulse * 0.6;
+      this.flapperGlowMaterial.emissiveIntensity = 1.05 + proudPulse * 0.45;
       return;
     }
 
@@ -2403,10 +2494,10 @@ export class ChristmasWheel {
     this.crownJewelMaterial.emissive.setHex(0xffca5c);
 
     this.hubHaloMaterial.emissiveIntensity =
-      0.95 + breathe * 0.5 + this.currentTension * 0.45 + celebrationBoost;
+      0.95 + breathe * 0.5 + this.currentTension * 0.45 + celebrationBoost + this.repairJoltFlash * 1.5;
 
     this.crownJewelMaterial.emissiveIntensity =
-      1.35 + breathe * 0.45 + this.flapperImpactGlow * 1.1 + celebrationBoost;
+      1.35 + breathe * 0.45 + this.flapperImpactGlow * 1.1 + celebrationBoost + this.repairJoltFlash * 1.0;
 
     const pointerPhaseBoost =
       this.currentPhase === 'tension' || this.currentPhase === 'photofinish' ? 0.85 : 0;

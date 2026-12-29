@@ -27,18 +27,28 @@ const SETTLE_BEFORE_END_SEC = 0.22;
 const HOLD_STALL_BEFORE_END_SEC = 2.4;
 const HOLD_PEAK_BEFORE_END_SEC = 0.85;
 
-// Round 3 derailment & automatic recovery timing constants (seconds)
+// Round 5 derailment & Elf Rescue Squad timing constants (seconds, ~16.45s total)
 const DERAIL_TRIGGER_PROGRESS = 0.725;
 const DERAIL_WOBBLE_END = 1.15;
 const DERAIL_CRASH_TIME = 3.05;
-const DERAIL_RECOVER_START = 3.8;
-const DERAIL_LOCK_TIME = 5.15;
-const DERAIL_TOTAL_DURATION = 5.45;
+const DERAIL_ELF_PEEK_START = 4.45;
+const DERAIL_ELF_INSPECT_START = 6.65;
+const DERAIL_ELF_REPAIR_START = 10.35;
+const DERAIL_ELF_MOUNT_START = 13.35;
+const DERAIL_TOTAL_DURATION = 16.45;
 
-// Bounce physics constants for runaway wheel falling off axle onto stage floor (y = 0)
+const ELF_REPAIR_HIT_PROGRESS = [0.16, 0.4, 0.64, 0.88] as const;
+const ELF_INSPECT_LIGHTBULB_PROGRESS = 0.84;
+const ELF_MOUNT_LOCK_PROGRESS = 0.94;
+
+// Crash coordinates & bounce physics for runaway wheel falling off axle onto stage floor (y = 0)
+const DERAIL_CRASH_DIST_X = 4.25;
+const DERAIL_CRASH_OFFSET_Z = 1.95;
 const DERAIL_GRAVITY = 15.0;
 const DERAIL_FLOOR_OFFSET_Y = -(WHEEL_CENTER.y - WHEEL_RADIUS); // -0.80m
 const DERAIL_CRASH_OFFSET_Y = -1.75;
+const DERAIL_CRASH_TILT_X = 0.92;
+const DERAIL_CRASH_TILT_Y_MAG = 0.45;
 const DERAIL_POP_VY = 0.65;
 const DERAIL_BOUNCE1_TIME = 0.373; // relative to detach (1.15s)
 const DERAIL_BOUNCE1_VY = 2.37;
@@ -81,7 +91,14 @@ export interface SpinChoreographerCallbacks {
   onDerailBounce?: (intensity: number) => void;
   onDerailCrash?: () => void;
   onDerailRecoverStart?: () => void;
+  onElfPeek?: () => void;
+  onElfInspect?: () => void;
+  onElfLightbulb?: () => void;
+  onElfRepairStart?: () => void;
+  onElfRepairHit?: () => void;
+  onElfMountStart?: () => void;
   onDerailLocked?: () => void;
+  onRespinReady?: () => void;
   onAutoRespin?: () => void;
 }
 
@@ -155,7 +172,7 @@ export class SpinChoreographer {
   private cliffhangerHoldFired = false;
   private activeFinishStyle: FinishStyle | null = null;
 
-  // Round 3 derailment state
+  // Round 5 derailment & Elf Rescue Squad state
   private willDerail = false;
   private derailActive = false;
   private derailElapsed = 0;
@@ -167,9 +184,14 @@ export class SpinChoreographer {
   private derailBounce1Fired = false;
   private derailBounce2Fired = false;
   private derailCrashFired = false;
-  private derailRecoverFired = false;
+  private elfPeekFired = false;
+  private elfInspectFired = false;
+  private elfLightbulbFired = false;
+  private elfRepairStartFired = false;
+  private elfRepairHitsFired = 0;
+  private elfMountStartFired = false;
   private derailLockedFired = false;
-  private derailAutoRespinFired = false;
+  private respinReadyFired = false;
   private currentDerail: DerailTransform | null = null;
 
   // Dynamic normalized timeline milestones for the active spin
@@ -270,6 +292,14 @@ export class SpinChoreographer {
     return this.currentSpinAngle;
   }
 
+  private getCrashPos(dir: 1 | -1): { x: number; y: number; z: number } {
+    return {
+      x: WHEEL_CENTER.x + dir * DERAIL_CRASH_DIST_X,
+      y: WHEEL_CENTER.y + DERAIL_CRASH_OFFSET_Y,
+      z: WHEEL_CENTER.z + DERAIL_CRASH_OFFSET_Z,
+    };
+  }
+
   private clearDerailState(): void {
     this.willDerail = false;
     this.derailActive = false;
@@ -280,9 +310,14 @@ export class SpinChoreographer {
     this.derailBounce1Fired = false;
     this.derailBounce2Fired = false;
     this.derailCrashFired = false;
-    this.derailRecoverFired = false;
+    this.elfPeekFired = false;
+    this.elfInspectFired = false;
+    this.elfLightbulbFired = false;
+    this.elfRepairStartFired = false;
+    this.elfRepairHitsFired = 0;
+    this.elfMountStartFired = false;
     this.derailLockedFired = false;
-    this.derailAutoRespinFired = false;
+    this.respinReadyFired = false;
     this.currentDerail = null;
   }
 
@@ -958,18 +993,19 @@ export class SpinChoreographer {
   }
 
   /**
-   * Computes physical 3D derailment transform, rolling angle coupling, floor bounces,
-   * topple crash, and magical recovery levitation for derailElapsed in [0, 5.45s].
+   * Computes physical 3D derailment transform and full multi-act Elf Rescue choreography
+   * across [0, 16.45s], ending cleanly in 'respin_ready' (waiting for Spacebar!).
    */
   private evaluateDerailment(dt: number, emitEvents: boolean): SpinUpdate {
     const t = clamp(this.derailElapsed, 0, DERAIL_TOTAL_DURATION);
     const dir = this.derailDir;
     const count = Math.max(1, this.participantCount);
     const delta = TWO_PI / count;
-    const crashX = dir * 4.65;
-    const crashZ = 2.05;
-    const crashTiltX = 0.92;
-    const crashTiltY = dir * 0.46;
+    const crashX = dir * DERAIL_CRASH_DIST_X;
+    const crashZ = DERAIL_CRASH_OFFSET_Z;
+    const crashTiltX = DERAIL_CRASH_TILT_X;
+    const crashTiltY = dir * DERAIL_CRASH_TILT_Y_MAG;
+    const crashPos = this.getCrashPos(dir);
 
     let offsetX = 0;
     let offsetY = 0;
@@ -979,16 +1015,18 @@ export class SpinChoreographer {
     let wobbleIntensity = 0;
     let isDetached = false;
     let stage: DerailStage = 'wobble';
+    let stageProgress = 0;
     let phase: AppPhase = 'derailing';
     let pegPassEvents = 0;
     let tensionFactor = 0;
 
     if (t < DERAIL_WOBBLE_END) {
-      // Stage 1: Wobble & axle bearing failure (0.0s -> 1.15s)
+      // Stage 1: Wobble & axle bearing failure (0.00s -> 1.15s)
       stage = 'wobble';
       phase = 'derailing';
       isDetached = false;
-      const s = t / DERAIL_WOBBLE_END;
+      const s = clamp(t / DERAIL_WOBBLE_END, 0, 1);
+      stageProgress = s;
       wobbleIntensity = smoothstep(0, 1, s);
       tensionFactor = 0.72 * (1 - 0.3 * s);
 
@@ -1029,8 +1067,9 @@ export class SpinChoreographer {
       const rt = t - DERAIL_WOBBLE_END;
       const rollDur = DERAIL_CRASH_TIME - DERAIL_WOBBLE_END; // 1.90s
       const rn = clamp(rt / rollDur, 0, 1);
+      stageProgress = rn;
 
-      // Smooth curved path sideways & forward (staying well clear of HeroGiftBox at (0,0,3.6))
+      // Smooth curved path sideways & forward (clear of HeroGiftBox at (0,0,3.6))
       offsetX = crashX * (1 - Math.pow(1 - rn, 1.85));
       offsetZ = 0.44 + (crashZ - 0.44) * (1 - Math.pow(1 - rn, 2.2));
 
@@ -1087,14 +1126,15 @@ export class SpinChoreographer {
           this.callbacks.onDerailBounce?.(0.55);
         }
       }
-    } else if (t < DERAIL_RECOVER_START) {
-      // Stage 3: Crashed comedic aftermath on snowy stage edge (3.05s -> 3.80s)
+    } else if (t < DERAIL_ELF_PEEK_START) {
+      // Stage 3: Comedic dramatic pause after crash (3.05s -> 4.45s, 1.40s)
       stage = 'crashed';
       phase = 'derailing';
       isDetached = true;
       wobbleIntensity = 0.25;
 
       const ct = t - DERAIL_CRASH_TIME;
+      stageProgress = clamp(ct / (DERAIL_ELF_PEEK_START - DERAIL_CRASH_TIME), 0, 1);
       const clatter = Math.exp(-7.5 * ct) * Math.sin(ct * 20);
       offsetX = crashX;
       offsetY = DERAIL_CRASH_OFFSET_Y + Math.abs(clatter) * 0.06;
@@ -1108,51 +1148,177 @@ export class SpinChoreographer {
         this.triggerCameraShake(0.48);
         this.callbacks.onDerailCrash?.();
       }
-    } else {
-      // Stage 4: Magical Christmas levitation back onto the stand axle (3.80s -> 5.45s)
-      phase = 'recovering';
+    } else if (t < DERAIL_ELF_INSPECT_START) {
+      // Stage 4: Elf Peek (4.45s -> 6.65s, 2.20s): 3 cute elves shyly peek out behind trees & stand
+      stage = 'elf_peek';
+      phase = 'derailing';
+      isDetached = true;
+      wobbleIntensity = 0.12;
+      stageProgress = clamp(
+        (t - DERAIL_ELF_PEEK_START) / (DERAIL_ELF_INSPECT_START - DERAIL_ELF_PEEK_START),
+        0,
+        1
+      );
 
-      if (emitEvents && !this.derailRecoverFired) {
-        this.derailRecoverFired = true;
-        this.callbacks.onDerailRecoverStart?.();
+      offsetX = crashX;
+      offsetY = DERAIL_CRASH_OFFSET_Y;
+      offsetZ = crashZ;
+      tiltX = crashTiltX;
+      tiltY = crashTiltY;
+      this.currentAngularVelocity = 0;
+
+      if (emitEvents && !this.elfPeekFired) {
+        this.elfPeekFired = true;
+        this.callbacks.onElfPeek?.();
+      }
+    } else if (t < DERAIL_ELF_REPAIR_START) {
+      // Stage 5: Elf Inspect & Huddle Discussion (6.65s -> 10.35s, 3.70s)
+      stage = 'elf_inspect';
+      phase = 'derailing';
+      isDetached = true;
+      wobbleIntensity = 0.08;
+      stageProgress = clamp(
+        (t - DERAIL_ELF_INSPECT_START) / (DERAIL_ELF_REPAIR_START - DERAIL_ELF_INSPECT_START),
+        0,
+        1
+      );
+
+      offsetX = crashX;
+      offsetY = DERAIL_CRASH_OFFSET_Y;
+      offsetZ = crashZ;
+      tiltX = crashTiltX;
+      tiltY = crashTiltY;
+      this.currentAngularVelocity = 0;
+
+      if (emitEvents) {
+        if (!this.elfInspectFired) {
+          this.elfInspectFired = true;
+          this.callbacks.onElfInspect?.();
+        }
+        if (!this.elfLightbulbFired && stageProgress >= ELF_INSPECT_LIGHTBULB_PROGRESS) {
+          this.elfLightbulbFired = true;
+          this.callbacks.onElfLightbulb?.();
+        }
+      }
+    } else if (t < DERAIL_ELF_MOUNT_START) {
+      // Stage 6: Elf Repair Workshop (10.35s -> 13.35s, 3.00s): 4 mallet whacks + wrench cranking!
+      stage = 'elf_repair';
+      phase = 'recovering';
+      isDetached = true;
+      const repairDur = DERAIL_ELF_MOUNT_START - DERAIL_ELF_REPAIR_START;
+      stageProgress = clamp((t - DERAIL_ELF_REPAIR_START) / repairDur, 0, 1);
+      wobbleIntensity = Math.max(0, 0.35 * (1 - stageProgress));
+
+      // Sum crisp comedic jolt impulses from each mallet whack so you see the wheel bounce on every hit!
+      let jolt = 0;
+      for (const hitP of ELF_REPAIR_HIT_PROGRESS) {
+        if (stageProgress >= hitP) {
+          const dtHit = (stageProgress - hitP) * repairDur;
+          jolt += Math.exp(-12 * dtHit) * Math.sin(dtHit * 38);
+        }
       }
 
-      if (t < DERAIL_LOCK_TIME) {
-        stage = 'recovering';
+      offsetX = crashX + jolt * 0.04;
+      offsetY = DERAIL_CRASH_OFFSET_Y + Math.abs(jolt) * 0.09;
+      offsetZ = crashZ;
+      tiltX = crashTiltX + jolt * 0.075;
+      tiltY = crashTiltY + jolt * 0.045;
+      this.currentAngularVelocity = 0;
+
+      if (emitEvents) {
+        if (!this.elfRepairStartFired) {
+          this.elfRepairStartFired = true;
+          this.callbacks.onDerailRecoverStart?.();
+          this.callbacks.onElfRepairStart?.();
+        }
+        while (
+          this.elfRepairHitsFired < ELF_REPAIR_HIT_PROGRESS.length &&
+          stageProgress >= ELF_REPAIR_HIT_PROGRESS[this.elfRepairHitsFired]
+        ) {
+          this.elfRepairHitsFired++;
+          this.triggerCameraShake(0.16);
+          this.callbacks.onElfRepairHit?.();
+        }
+      }
+    } else if (t < DERAIL_TOTAL_DURATION) {
+      // Stage 7: Elf Mount (13.35s -> 16.45s, 3.10s): elves heave wheel upright, carry back, & lock onto axle!
+      stage = 'elf_mount';
+      phase = 'recovering';
+      const mountDur = DERAIL_TOTAL_DURATION - DERAIL_ELF_MOUNT_START;
+      stageProgress = clamp((t - DERAIL_ELF_MOUNT_START) / mountDur, 0, 1);
+      wobbleIntensity = 0;
+
+      if (emitEvents && !this.elfMountStartFired) {
+        this.elfMountStartFired = true;
+        this.callbacks.onElfMountStart?.();
+      }
+
+      if (stageProgress < 0.22) {
+        // Sub-phase A (0.00 -> 0.22): Heave fallen wheel upright with effort bounce
+        const a = smoothstep(0, 0.22, stageProgress);
+        const effortHop = Math.sin(Math.PI * a) * 0.18;
+        offsetX = crashX;
+        offsetY = DERAIL_CRASH_OFFSET_Y + (-0.45 - DERAIL_CRASH_OFFSET_Y) * a + effortHop;
+        offsetZ = crashZ;
+        tiltX = crashTiltX * (1 - a);
+        tiltY = crashTiltY * (1 - a);
         isDetached = true;
-        wobbleIntensity = 0;
-
-        const recDur = DERAIL_LOCK_TIME - DERAIL_RECOVER_START; // 1.35s
-        const s = clamp((t - DERAIL_RECOVER_START) / recDur, 0, 1);
-        const e = smoothstep(0, 1, s);
-
-        offsetX = crashX * (1 - e);
-        offsetY = DERAIL_CRASH_OFFSET_Y * (1 - e) + 1.35 * Math.sin(Math.PI * e);
-        offsetZ = crashZ * (1 - e) + 0.42 * Math.sin(Math.PI * e);
-        tiltX = crashTiltX * (1 - e);
-        tiltY = crashTiltY * (1 - e);
-
-        const magicSpinVel = 1.8 * (1 - e);
-        this.currentSpinAngle += magicSpinVel * dt;
-        this.currentAngularVelocity = magicSpinVel;
-        this.lastPegFloor = Math.floor((Math.PI / 2 + this.currentSpinAngle) / delta);
+      } else if (stageProgress < 0.84) {
+        // Sub-phase B (0.22 -> 0.84): Carry upright wheel together back across stage with walking bob
+        const b = clamp((stageProgress - 0.22) / 0.62, 0, 1);
+        const eb = smoothstep(0, 1, b);
+        const walkBob = Math.abs(Math.sin(b * Math.PI * 6)) * 0.14 * (1 - 0.35 * eb);
+        offsetX = crashX * (1 - eb);
+        offsetZ = crashZ + (0.25 - crashZ) * eb;
+        offsetY = -0.45 * (1 - eb) + walkBob;
+        tiltX = Math.sin(b * Math.PI * 6) * 0.035 * (1 - eb);
+        tiltY = Math.cos(b * Math.PI * 6) * 0.04 * (1 - eb);
+        isDetached = true;
+      } else if (stageProgress < ELF_MOUNT_LOCK_PROGRESS) {
+        // Sub-phase C (0.84 -> 0.94): Final heave-push straight onto the stand axle
+        const c = smoothstep(0.84, ELF_MOUNT_LOCK_PROGRESS, stageProgress);
+        offsetX = 0;
+        offsetZ = 0.25 * (1 - c);
+        offsetY = 0.06 * Math.sin(Math.PI * c);
+        tiltX = 0;
+        tiltY = 0;
+        isDetached = true;
       } else {
-        // Snapped cleanly locked back onto the stand axle!
-        stage = 'none';
-        isDetached = false;
-        wobbleIntensity = 0;
+        // Sub-phase D (0.94 -> 1.00): Locked cleanly onto stand axle while elves cheer!
         offsetX = 0;
         offsetY = 0;
         offsetZ = 0;
         tiltX = 0;
         tiltY = 0;
-        this.currentAngularVelocity = 0;
+        isDetached = false;
 
         if (emitEvents && !this.derailLockedFired) {
           this.derailLockedFired = true;
-          this.triggerCameraShake(0.22);
+          this.triggerCameraShake(0.24);
           this.callbacks.onDerailLocked?.();
         }
+      }
+
+      this.currentAngularVelocity = 0;
+      this.lastPegFloor = Math.floor((Math.PI / 2 + this.currentSpinAngle) / delta);
+    } else {
+      // Stage 8 (t >= 16.45s): Pause cleanly in 'respin_ready' waiting for Spacebar!
+      stage = 'respin_ready';
+      phase = 'respin_ready';
+      stageProgress = 1;
+      isDetached = false;
+      wobbleIntensity = 0;
+      offsetX = 0;
+      offsetY = 0;
+      offsetZ = 0;
+      tiltX = 0;
+      tiltY = 0;
+      this.currentAngularVelocity = 0;
+
+      if (emitEvents && !this.derailLockedFired) {
+        this.derailLockedFired = true;
+        this.triggerCameraShake(0.24);
+        this.callbacks.onDerailLocked?.();
       }
     }
 
@@ -1165,6 +1331,9 @@ export class SpinChoreographer {
       wobbleIntensity,
       isDetached,
       stage,
+      rollDir: dir,
+      stageProgress,
+      crashPos,
     };
     this.currentDerail = derailTransform;
 
@@ -1194,13 +1363,12 @@ export class SpinChoreographer {
       derail: derailTransform,
     };
 
-    // At 5.45s, fire automatic guaranteed non-derailing respin!
-    if (emitEvents && t >= DERAIL_TOTAL_DURATION && !this.derailAutoRespinFired) {
-      this.derailAutoRespinFired = true;
+    // At 16.45s, pause cleanly in 'respin_ready' (NO automatic respin!) waiting for Spacebar
+    if (emitEvents && t >= DERAIL_TOTAL_DURATION && !this.respinReadyFired) {
+      this.respinReadyFired = true;
       this.derailActive = false;
       this.spinning = false;
-      this.currentDerail = null;
-      this.callbacks.onAutoRespin?.();
+      this.callbacks.onRespinReady?.();
     }
 
     return update;
@@ -1364,9 +1532,14 @@ export class SpinChoreographer {
       this.derailBounce1Fired = false;
       this.derailBounce2Fired = false;
       this.derailCrashFired = false;
-      this.derailRecoverFired = false;
+      this.elfPeekFired = false;
+      this.elfInspectFired = false;
+      this.elfLightbulbFired = false;
+      this.elfRepairStartFired = false;
+      this.elfRepairHitsFired = 0;
+      this.elfMountStartFired = false;
       this.derailLockedFired = false;
-      this.derailAutoRespinFired = false;
+      this.respinReadyFired = false;
 
       this.currentDerail = {
         offsetX: 0,
@@ -1377,6 +1550,9 @@ export class SpinChoreographer {
         wobbleIntensity: 0.05,
         isDetached: false,
         stage: 'wobble',
+        rollDir: this.derailDir,
+        stageProgress: 0,
+        crashPos: this.getCrashPos(this.derailDir),
       };
 
       this.callbacks.onCountdownTick?.(null);
@@ -1424,8 +1600,8 @@ export class SpinChoreographer {
   }
 
   /**
-   * Debug/testing hook: jumps immediately to a specific derailment stage
-   * ('wobble' | 'rolling' | 'crashed' | 'recovering') for deterministic QA inspection.
+   * Debug/testing hook: jumps immediately to any derailment or elf-rescue stage
+   * ('wobble' | 'rolling' | 'crashed' | 'elf_peek' | 'elf_inspect' | 'elf_repair' | 'elf_mount' | 'respin_ready').
    */
   jumpToDerailStage(stage: DerailStage, dir?: 1 | -1): SpinUpdate | null {
     if (!this.activeResult) {
@@ -1444,31 +1620,64 @@ export class SpinChoreographer {
     this.currentAngularVelocity = sample.velocity;
     this.derailStartVel = Math.max(1.4, sample.velocity);
     this.willDerail = true;
-    this.derailActive = true;
-    this.spinning = true;
+    this.derailActive = stage !== 'respin_ready';
+    this.spinning = stage !== 'respin_ready';
     this.launchDropFired = true;
     this.callbacks.onCountdownTick?.(null);
 
     const stageTimeMap: Record<Exclude<DerailStage, 'none'>, number> = {
       wobble: 0.72,
       rolling: 1.95,
-      crashed: 3.35,
-      recovering: 4.42,
+      crashed: 3.6,
+      elf_peek: 5.65,
+      elf_inspect: 9.45,
+      elf_repair: 11.55,
+      elf_mount: 14.95,
+      respin_ready: DERAIL_TOTAL_DURATION,
     };
 
-    this.derailElapsed = stageTimeMap[stage];
-    this.derailWobbleFired = this.derailElapsed >= 0;
-    this.derailDetachFired = this.derailElapsed >= DERAIL_WOBBLE_END;
-    this.derailBounce1Fired = this.derailElapsed >= DERAIL_WOBBLE_END + DERAIL_BOUNCE1_TIME;
-    this.derailBounce2Fired = this.derailElapsed >= DERAIL_WOBBLE_END + DERAIL_BOUNCE2_TIME;
-    this.derailCrashFired = this.derailElapsed >= DERAIL_CRASH_TIME;
-    this.derailRecoverFired = this.derailElapsed >= DERAIL_RECOVER_START;
-    this.derailLockedFired = this.derailElapsed >= DERAIL_LOCK_TIME;
-    this.derailAutoRespinFired = false;
+    const t = stageTimeMap[stage];
+    this.derailElapsed = t;
+    this.derailWobbleFired = t >= 0;
+    this.derailDetachFired = t >= DERAIL_WOBBLE_END;
+    this.derailBounce1Fired = t >= DERAIL_WOBBLE_END + DERAIL_BOUNCE1_TIME;
+    this.derailBounce2Fired = t >= DERAIL_WOBBLE_END + DERAIL_BOUNCE2_TIME;
+    this.derailCrashFired = t >= DERAIL_CRASH_TIME;
+    this.elfPeekFired = t >= DERAIL_ELF_PEEK_START;
+    this.elfInspectFired = t >= DERAIL_ELF_INSPECT_START;
+    const inspectP = clamp(
+      (t - DERAIL_ELF_INSPECT_START) / (DERAIL_ELF_REPAIR_START - DERAIL_ELF_INSPECT_START),
+      0,
+      1
+    );
+    this.elfLightbulbFired =
+      t >= DERAIL_ELF_REPAIR_START ||
+      (t >= DERAIL_ELF_INSPECT_START && inspectP >= ELF_INSPECT_LIGHTBULB_PROGRESS);
+    this.elfRepairStartFired = t >= DERAIL_ELF_REPAIR_START;
+    const repairP = clamp(
+      (t - DERAIL_ELF_REPAIR_START) / (DERAIL_ELF_MOUNT_START - DERAIL_ELF_REPAIR_START),
+      0,
+      1
+    );
+    this.elfRepairHitsFired =
+      t >= DERAIL_ELF_MOUNT_START
+        ? ELF_REPAIR_HIT_PROGRESS.length
+        : ELF_REPAIR_HIT_PROGRESS.filter((hp) => t >= DERAIL_ELF_REPAIR_START && repairP >= hp)
+            .length;
+    this.elfMountStartFired = t >= DERAIL_ELF_MOUNT_START;
+    const mountP = clamp(
+      (t - DERAIL_ELF_MOUNT_START) / (DERAIL_TOTAL_DURATION - DERAIL_ELF_MOUNT_START),
+      0,
+      1
+    );
+    this.derailLockedFired =
+      t >= DERAIL_TOTAL_DURATION ||
+      (t >= DERAIL_ELF_MOUNT_START && mountP >= ELF_MOUNT_LOCK_PROGRESS);
+    this.respinReadyFired = stage === 'respin_ready';
 
-    const rt = Math.max(0, this.derailElapsed - DERAIL_WOBBLE_END);
+    const rt = Math.max(0, t - DERAIL_WOBBLE_END);
     const rn = clamp(rt / (DERAIL_CRASH_TIME - DERAIL_WOBBLE_END), 0, 1);
-    this.derailPrevOffsetX = this.derailDir * 4.65 * (1 - Math.pow(1 - rn, 1.85));
+    this.derailPrevOffsetX = this.derailDir * DERAIL_CRASH_DIST_X * (1 - Math.pow(1 - rn, 1.85));
 
     const update = this.evaluateDerailment(0.016, false);
     this.lastEmittedPhase = update.phase;
@@ -1646,6 +1855,7 @@ export class SpinChoreographer {
 
       case 'derailing': {
         const derail = spinUpdate?.derail ?? this.currentDerail;
+        const dir = derail?.rollDir ?? this.derailDir;
         if (!derail || derail.stage === 'wobble') {
           // Pull back nervously from tense zoom so the shuddering wheel & stand fill the frame
           pos.set(
@@ -1656,8 +1866,28 @@ export class SpinChoreographer {
           lookAt.set(0, 3.5, 0.2);
           fov = 48;
           responsiveness = 5.2;
+        } else if (derail.stage === 'elf_peek') {
+          // Wide comedic framing showing empty stand, Christmas trees where elves peek, AND crashed wheel!
+          pos.set(
+            dir * 1.45 + 0.16 * Math.sin(elapsed * 0.6),
+            3.45,
+            11.8
+          );
+          lookAt.set(dir * 1.65, 1.95, 0.15);
+          fov = 52;
+          responsiveness = 3.6;
+        } else if (derail.stage === 'elf_inspect') {
+          // Closer, intimate low-angle shot centered right on the 3 elves inspecting & huddling beside the wheel!
+          pos.set(
+            dir * 2.95 + 0.22 * Math.sin(elapsed * 0.7),
+            2.55,
+            7.1
+          );
+          lookAt.set(dir * 3.85, 1.35, 1.85);
+          fov = 46;
+          responsiveness = 3.6;
         } else {
-          // Panic tracking camera: frames BOTH the empty stand AND the runaway/crashed wheel!
+          // Panic tracking camera for 'rolling' & 'crashed': frames BOTH empty stand AND runaway wheel!
           const wx = derail.offsetX;
           const wy = Math.max(1.2, WHEEL_CENTER.y + derail.offsetY);
           const wz = derail.offsetZ;
@@ -1678,23 +1908,49 @@ export class SpinChoreographer {
       }
 
       case 'recovering': {
-        // Heroic glide back to center as the wheel magically levitates onto the stand axle
         const derail = spinUpdate?.derail ?? this.currentDerail;
-        const wx = derail?.offsetX ?? 0;
-        const wy = derail?.offsetY ?? 0;
-        const wz = derail?.offsetZ ?? 0;
+        const dir = derail?.rollDir ?? this.derailDir;
+        if (derail?.stage === 'elf_repair') {
+          // Intimate workshop close-up framing the 3 elves hammering & wrenching the fallen wheel
+          pos.set(
+            dir * 2.85 + 0.18 * Math.sin(elapsed * 0.9),
+            2.48,
+            6.85
+          );
+          lookAt.set(dir * 3.9, 1.35, 1.9);
+          fov = 45;
+          responsiveness = 4.0;
+        } else {
+          // Dynamic tracking shot following the 3 elves carrying the wheel all the way back onto the stand!
+          const wx = derail?.offsetX ?? 0;
+          const wz = derail?.offsetZ ?? 0;
+          const carryT = smoothstep(0.22, ELF_MOUNT_LOCK_PROGRESS, derail?.stageProgress ?? 0);
+          pos.set(
+            wx * 0.45,
+            3.15 + 0.45 * carryT,
+            9.2 + 1.2 * carryT
+          );
+          lookAt.set(
+            wx * 0.72,
+            2.25 + 1.05 * carryT,
+            wz * 0.6
+          );
+          fov = 48;
+          responsiveness = 4.2;
+        }
+        break;
+      }
+
+      case 'respin_ready': {
+        // Proud heroic center-front view of the freshly repaired glowing wheel waiting for Spacebar!
         pos.set(
-          wx * 0.26,
-          3.72 + Math.max(0, wy * 0.2),
-          10.35
+          0.3 * Math.sin(elapsed * 0.3),
+          3.6,
+          10.4
         );
-        lookAt.set(
-          wx * 0.42,
-          3.35 + Math.max(-0.5, wy * 0.32),
-          wz * 0.35
-        );
-        fov = 47;
-        responsiveness = 3.8;
+        lookAt.set(0, 3.3, 0);
+        fov = 46;
+        responsiveness = 3.2;
         break;
       }
 

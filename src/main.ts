@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import {
   type AppPhase,
   type DerailStage,
+  type DerailTransform,
   type Participant,
   STAGE_PALETTE,
   type SpinResult,
@@ -22,6 +23,7 @@ import {
 } from './engine/SpinChoreographer';
 import { SpecialEffects } from './fx/SpecialEffects';
 import { type GiftBoxState, HeroGiftBox } from './fx/HeroGiftBox';
+import { ElfRescueSquad } from './fx/ElfRescueSquad';
 import { SoundEngine } from './audio/SoundEngine';
 import { LobbyOverlay } from './ui/LobbyOverlay';
 
@@ -195,6 +197,7 @@ class ChristmasWheelApp {
   private readonly stage: StageEnvironment;
   private readonly wheel: ChristmasWheel;
   private readonly giftBox: HeroGiftBox;
+  private readonly elves: ElfRescueSquad;
   private readonly fx: SpecialEffects;
   private readonly choreo: SpinChoreographer;
   private readonly audio: SoundEngine;
@@ -213,8 +216,8 @@ class ChristmasWheelApp {
 
   private isRespin = false;
   private derailStage: DerailStage = 'none';
+  private activeDerail: DerailTransform | null = null;
   private wobbleSparkTimer = 0;
-  private recoverySwirlTimer = 0;
 
   private currentWinner: Participant | null = null;
   private currentWinnerIndex: number | null = null;
@@ -223,7 +226,6 @@ class ChristmasWheelApp {
   private currentAngularVelocity = 0;
   private lastSpinUpdate: SpinUpdate | null = null;
   private flipFiredThisFrame = false;
-  private autoRespinTriggeredThisFrame = false;
 
   private celebrationTimer: number | null = null;
   private rafId: number | null = null;
@@ -245,10 +247,11 @@ class ChristmasWheelApp {
     // 1. Load persisted user-entered settings & participants (clean empty list if none saved)
     this.loadPersistedState();
 
-    // 2. Initialize 3D Stage, Wheel, Hero Gift Box, and Special Effects
+    // 2. Initialize 3D Stage, Wheel, Hero Gift Box, Elf Rescue Squad, and Special Effects
     this.stage = new StageEnvironment(this.canvasContainer);
     this.wheel = new ChristmasWheel();
     this.giftBox = new HeroGiftBox();
+    this.elves = new ElfRescueSquad();
     this.audio = new SoundEngine();
     this.audio.setVolume(this.volume);
     this.audio.setMuted(this.muted);
@@ -266,6 +269,7 @@ class ChristmasWheelApp {
 
     this.stage.scene.add(this.wheel.group);
     this.stage.scene.add(this.giftBox.group);
+    this.stage.scene.add(this.elves.group);
     this.stage.scene.add(this.fx.group);
 
     // 3. Initialize Spin Choreographer & Camera Director
@@ -321,23 +325,51 @@ class ChristmasWheelApp {
         this.fx.emitCrashBurst(this.wheel.getHubWorldPosition());
         this.overlay?.setDerailState('crashed');
       },
-      onDerailRecoverStart: () => {
-        this.derailStage = 'recovering';
-        this.recoverySwirlTimer = 0;
-        this.audio.playDerailRecover();
-        this.stage.setMood('recovering', 0.5);
-        this.overlay?.setDerailState('recovering');
+      onElfPeek: () => {
+        this.derailStage = 'elf_peek';
+        this.audio.playElfPeek();
+        this.overlay?.setDerailState('elf_peek');
+      },
+      onElfInspect: () => {
+        this.derailStage = 'elf_inspect';
+        this.audio.playElfChatter();
+        this.overlay?.setDerailState('elf_inspect');
+      },
+      onElfLightbulb: () => {
+        this.audio.playElfLightbulb();
+      },
+      onElfRepairStart: () => {
+        this.derailStage = 'elf_repair';
+        this.stage.setMood('recovering', 0.45);
+        this.overlay?.setDerailState('elf_repair');
+      },
+      onElfRepairHit: () => {
+        this.audio.playElfRepairTap();
+        this.fx.emitRepairSparks(this.wheel.getHubWorldPosition());
+        this.wheel.triggerRepairJolt();
+      },
+      onElfMountStart: () => {
+        this.derailStage = 'elf_mount';
+        this.audio.playElfHeave();
+        this.overlay?.setDerailState('elf_mount');
       },
       onDerailLocked: () => {
-        this.derailStage = 'none';
         this.wheel.setDerailTransform(null);
         this.audio.playDerailLock();
-        this.fx.emitDerailSparks(this.wheel.getHubWorldPosition(), 0.9);
+        this.audio.playElfCheer();
+        this.fx.emitDerailSparks(this.wheel.getHubWorldPosition(), 1.0);
         this.stage.triggerFlash(0xffd26a, 1.1);
       },
-      onAutoRespin: () => {
-        this.autoRespinTriggeredThisFrame = true;
-        this.startSpin({ isRespin: true, forceDerail: false });
+      onRespinReady: () => {
+        this.blurActiveButton();
+        this.phase = 'respin_ready';
+        this.derailStage = 'respin_ready';
+        this.currentAngularVelocity = 0;
+        this.wheel.setDerailTransform(null);
+        this.wheel.setPhase('respin_ready', 0);
+        this.stage.setMood('respin_ready', 0);
+        this.overlay?.setPhase('respin_ready');
+        this.overlay?.setDerailState('respin_ready');
       },
     });
 
@@ -363,6 +395,9 @@ class ChristmasWheelApp {
       },
       onStartSpin: () => {
         this.startSpin();
+      },
+      onStartRespin: () => {
+        this.startRespinFromReady();
       },
       onOpenGift: () => {
         this.openGift();
@@ -685,8 +720,8 @@ class ChristmasWheelApp {
 
     this.isRespin = false;
     this.derailStage = 'none';
+    this.activeDerail = null;
     this.wobbleSparkTimer = 0;
-    this.recoverySwirlTimer = 0;
     this.winnerRecordedForSpin = false;
     this.lastSpinUpdate = null;
 
@@ -699,6 +734,7 @@ class ChristmasWheelApp {
     this.currentAngularVelocity = 0;
 
     this.choreo.reset(0);
+    this.elves.reset();
     this.wheel.setDerailTransform(null);
     this.wheel.setSpinAngle(0, 0, 1 / 60);
     this.overlay.setRespinBadge(false);
@@ -745,9 +781,10 @@ class ChristmasWheelApp {
     this.audio.stopGetReadySong();
     this.audio.updateSuspense(0, false, 0.016);
 
-    // Clear 3D fireworks, confetti, gift box, derail transform, and wheel highlight
+    // Clear 3D fireworks, confetti, gift box, elves, derail transform, and wheel highlight
     this.fx.clear();
     this.giftBox.reset();
+    this.elves.reset();
     this.wheel.setDerailTransform(null);
     this.wheel.highlightWinner(null);
 
@@ -760,8 +797,8 @@ class ChristmasWheelApp {
     this.phase = 'lobby';
     this.isRespin = false;
     this.derailStage = 'none';
+    this.activeDerail = null;
     this.wobbleSparkTimer = 0;
-    this.recoverySwirlTimer = 0;
     this.roundNumber = 1;
     this.history = [];
     this.customGiftLabel = '';
@@ -799,6 +836,13 @@ class ChristmasWheelApp {
     return this.getStateSnapshot();
   }
 
+  private blurActiveButton(): void {
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active.tagName === 'BUTTON') {
+      active.blur();
+    }
+  }
+
   public startSpin(optionsOrPreset?: SuspensePreset | StartSpinRequest): SpinResult | null {
     if (this.participants.length < 2) {
       return null;
@@ -815,6 +859,9 @@ class ChristmasWheelApp {
       return this.choreo.getActiveResult();
     }
 
+    // Release focus from collapsed lobby buttons so Spacebar never re-triggers them off-screen
+    this.blurActiveButton();
+
     if (opts.preset && isValidPreset(opts.preset)) {
       this.preset = opts.preset;
       this.overlay.setPreset(opts.preset);
@@ -828,13 +875,14 @@ class ChristmasWheelApp {
 
     this.isRespin = isRespin;
     this.derailStage = 'none';
+    this.activeDerail = null;
     this.wobbleSparkTimer = 0;
-    this.recoverySwirlTimer = 0;
     this.activeGiftLabel =
       this.customGiftLabel.trim() || `Kerstpakje #${this.roundNumber}`;
     this.winnerRecordedForSpin = false;
     this.lastSpinUpdate = null;
 
+    this.elves.reset();
     this.wheel.setDerailTransform(null);
     this.wheel.highlightWinner(null);
     this.giftBox.reset();
@@ -863,6 +911,15 @@ class ChristmasWheelApp {
     return result;
   }
 
+  private startRespinFromReady(): void {
+    if (this.phase !== 'respin_ready') {
+      return;
+    }
+    this.elves.reset();
+    this.activeDerail = null;
+    this.startSpin({ isRespin: true, forceDerail: false });
+  }
+
   public triggerManualDerail(): boolean {
     if (!this.choreo.isSpinning()) {
       return false;
@@ -877,12 +934,24 @@ class ChristmasWheelApp {
       return;
     }
 
+    if (nextPhase === 'respin_ready') {
+      this.blurActiveButton();
+      this.phase = 'respin_ready';
+      this.derailStage = 'respin_ready';
+      this.wheel.setDerailTransform(null);
+      this.wheel.setPhase('respin_ready', 0);
+      this.stage.setMood('respin_ready', 0);
+      this.overlay.setPhase('respin_ready', null, this.activeGiftLabel);
+      this.overlay.setDerailState('respin_ready');
+      return;
+    }
+
     this.phase = nextPhase;
     const tension =
       nextPhase === 'derailing'
-        ? 0.7
+        ? this.lastSpinUpdate?.tensionFactor ?? 0.7
         : nextPhase === 'recovering'
-          ? 0.5
+          ? 0.45
           : this.lastSpinUpdate?.tensionFactor ?? 0;
     this.stage.setMood(nextPhase, tension);
     this.wheel.setPhase(nextPhase, tension);
@@ -940,6 +1009,8 @@ class ChristmasWheelApp {
 
     this.phase = 'celebration';
     this.derailStage = 'none';
+    this.activeDerail = null;
+    this.elves.reset();
     this.overlay.setDerailState('none');
     this.wheel.highlightWinner(this.currentWinnerIndex);
     this.wheel.setPhase('celebration', 0);
@@ -991,6 +1062,7 @@ class ChristmasWheelApp {
 
     this.phase = 'gift_ready';
     this.derailStage = 'none';
+    this.blurActiveButton();
     this.wheel.setDerailTransform(null);
     this.wheel.highlightWinner(this.currentWinnerIndex);
     this.wheel.setPhase('gift_ready', 0);
@@ -1090,8 +1162,8 @@ class ChristmasWheelApp {
     this.phase = 'lobby';
     this.isRespin = false;
     this.derailStage = 'none';
+    this.activeDerail = null;
     this.wobbleSparkTimer = 0;
-    this.recoverySwirlTimer = 0;
     this.currentWinner = null;
     this.currentWinnerIndex = null;
     this.winnerRecordedForSpin = false;
@@ -1102,6 +1174,7 @@ class ChristmasWheelApp {
     this.audio.updateSuspense(0, false, 0.016);
     this.fx.clear();
     this.giftBox.reset();
+    this.elves.reset();
     this.wheel.setDerailTransform(null);
     this.wheel.highlightWinner(null);
     this.wheel.setPhase('lobby', 0);
@@ -1168,11 +1241,23 @@ class ChristmasWheelApp {
       return;
     }
 
+    // In 'respin_ready', Spacebar ALWAYS launches the respin cleanly regardless of button focus
+    if (this.phase === 'respin_ready' && ev.code === 'Space') {
+      ev.preventDefault();
+      if (!ev.repeat) {
+        this.startRespinFromReady();
+      }
+      return;
+    }
+
     const isButtonFocused = target !== null && target.tagName === 'BUTTON';
     if ((ev.code === 'Space' || ev.key === 'Enter') && !isButtonFocused) {
       if (this.phase === 'lobby' && this.participants.length >= 2) {
         ev.preventDefault();
         this.startSpin();
+      } else if (this.phase === 'respin_ready') {
+        ev.preventDefault();
+        this.startRespinFromReady();
       } else if (this.phase === 'gift_ready' || this.phase === 'celebration') {
         ev.preventDefault();
         this.openGift();
@@ -1199,22 +1284,24 @@ class ChristmasWheelApp {
     const dt = Math.min(Math.max(rawDt, 0.0001), 0.05);
     this.elapsedSec += dt;
 
-    // 1. Advance active spin / derailment choreography
+    // 1. Advance active spin / derailment / elf rescue choreography
     if (this.choreo.isSpinning()) {
       this.flipFiredThisFrame = false;
-      this.autoRespinTriggeredThisFrame = false;
       const update = this.choreo.updateSpin(dt);
 
-      if (update && !this.autoRespinTriggeredThisFrame) {
+      if (update) {
         this.lastSpinUpdate = update;
         this.currentSpinAngle = update.spinAngle;
         this.currentAngularVelocity = update.angularVelocity;
 
         const derail = update.derail ?? null;
+        this.activeDerail = derail;
         this.derailStage = derail?.stage ?? 'none';
 
         // Apply derail transform BEFORE spin angle so detached flapper physics react immediately
-        this.wheel.setDerailTransform(derail);
+        this.wheel.setDerailTransform(
+          derail && derail.stage !== 'respin_ready' ? derail : null
+        );
         this.wheel.setSpinAngle(update.spinAngle, update.angularVelocity, dt);
         this.wheel.setPhase(update.phase, update.tensionFactor);
         this.stage.setMood(update.phase, update.tensionFactor);
@@ -1222,7 +1309,7 @@ class ChristmasWheelApp {
         const activeParticipant = this.participants[update.currentSliceIndex] ?? null;
         this.overlay.setLivePointerParticipant(activeParticipant, update.phase);
 
-        // Periodic hub failure sparks during wobble & magical stardust swirl during recovery
+        // Periodic hub failure sparks during axle wobble
         if (derail?.stage === 'wobble') {
           this.wobbleSparkTimer += dt;
           if (this.wobbleSparkTimer >= 0.13) {
@@ -1233,25 +1320,16 @@ class ChristmasWheelApp {
           this.wobbleSparkTimer = 0;
         }
 
-        if (derail?.stage === 'recovering') {
-          this.recoverySwirlTimer += dt;
-          if (this.recoverySwirlTimer >= 0.06) {
-            this.recoverySwirlTimer = 0;
-            this.fx.emitMagicRecoverySwirl(this.wheel.getHubWorldPosition());
-          }
-        } else {
-          this.recoverySwirlTimer = 0;
-        }
-
-        const isDetachedOrRecovering =
+        const isDetachedOrRescue =
           derail?.isDetached === true ||
           update.phase === 'derailing' ||
-          update.phase === 'recovering';
+          update.phase === 'recovering' ||
+          update.phase === 'respin_ready';
 
         if (
           update.pegPassEvents > 0 &&
           !this.flipFiredThisFrame &&
-          !isDetachedOrRecovering
+          !isDetachedOrRescue
         ) {
           this.audio.playPegTick(update.angularVelocity, update.tensionFactor);
           const tipWorld = this.wheel.getFlapperTipWorldPosition();
@@ -1266,7 +1344,11 @@ class ChristmasWheelApp {
           update.phase === 'tension' || update.phase === 'photofinish';
         this.audio.updateSuspense(update.tensionFactor, suspenseActive, dt);
 
-        if (update.progress >= 1 && !this.choreo.isDerailing()) {
+        if (
+          update.progress >= 1 &&
+          !this.choreo.isDerailing() &&
+          update.phase !== 'respin_ready'
+        ) {
           this.enterCelebration(false);
         }
       }
@@ -1275,13 +1357,22 @@ class ChristmasWheelApp {
       this.audio.updateSuspense(0, false, dt);
     }
 
-    // 2. Advance 3D Hero Gift Box & detect completion of opening animation
+    // 2. Advance 3D Elf Rescue Squad (continues smoothly in 'respin_ready' so elves wave & hop away!)
+    const elfDerail =
+      this.phase === 'derailing' ||
+      this.phase === 'recovering' ||
+      this.phase === 'respin_ready'
+        ? this.activeDerail
+        : null;
+    this.elves.update(dt, this.elapsedSec, elfDerail, this.wheel.getHubWorldPosition());
+
+    // 3. Advance 3D Hero Gift Box & detect completion of opening animation
     this.giftBox.update(dt, this.elapsedSec);
     if (this.phase === 'gift_opening' && this.giftBox.getState() === 'opened') {
       this.enterGiftOpened();
     }
 
-    // 3. Advance 3D wheel effects, special effects, camera director & stage atmosphere
+    // 4. Advance 3D wheel effects, special effects, camera director & stage atmosphere
     this.wheel.update(dt, this.elapsedSec);
     this.fx.update(dt, this.elapsedSec);
     this.choreo.updateCamera(
@@ -1293,7 +1384,7 @@ class ChristmasWheelApp {
     );
     this.stage.update(dt, this.elapsedSec, this.currentAngularVelocity);
 
-    // 4. Render HDR scene + bloom
+    // 5. Render HDR scene + bloom
     this.stage.render();
 
     this.rafId = window.requestAnimationFrame((nextMs) => this.tick(nextMs));
@@ -1367,9 +1458,15 @@ class ChristmasWheelApp {
       this.phase = update.phase;
 
       const derail = update.derail ?? null;
+      this.activeDerail = derail;
       this.derailStage = derail?.stage ?? 'none';
+      if (this.phase === 'respin_ready') {
+        this.blurActiveButton();
+      }
 
-      this.wheel.setDerailTransform(derail);
+      this.wheel.setDerailTransform(
+        derail && derail.stage !== 'respin_ready' ? derail : null
+      );
       this.wheel.setSpinAngle(update.spinAngle, update.angularVelocity, 1 / 60);
       this.wheel.setPhase(update.phase, update.tensionFactor);
       this.stage.setMood(update.phase, update.tensionFactor);
@@ -1377,12 +1474,16 @@ class ChristmasWheelApp {
       this.overlay.setDerailState(this.derailStage);
       this.choreo.snapCameraToPhase(this.stage.camera, update.phase, this.elapsedSec, update);
 
+      // Update Elf Rescue Squad synchronously so elves are framed immediately on inspect/screenshot
+      this.elves.update(0.016, this.elapsedSec, derail, this.wheel.getHubWorldPosition());
+
       if (this.derailStage === 'rolling' || this.derailStage === 'wobble') {
         this.fx.emitDerailSparks(this.wheel.getHubWorldPosition(), 1.0);
       } else if (this.derailStage === 'crashed') {
         this.fx.emitCrashBurst(this.wheel.getHubWorldPosition());
-      } else if (this.derailStage === 'recovering') {
-        this.fx.emitMagicRecoverySwirl(this.wheel.getHubWorldPosition());
+      } else if (this.derailStage === 'elf_repair') {
+        this.fx.emitRepairSparks(this.wheel.getHubWorldPosition());
+        this.wheel.triggerRepairJolt();
       }
 
       this.fx.update(0.04, this.elapsedSec);
@@ -1410,7 +1511,11 @@ class ChristmasWheelApp {
     }
 
     if (targetPhase === 'recovering') {
-      return this.jumpToDerailStage('recovering', 1);
+      return this.jumpToDerailStage('elf_repair', 1);
+    }
+
+    if (targetPhase === 'respin_ready') {
+      return this.jumpToDerailStage('respin_ready', 1);
     }
 
     if (
@@ -1443,7 +1548,9 @@ class ChristmasWheelApp {
         this.currentAngularVelocity = update.angularVelocity;
         this.phase = update.phase;
         this.derailStage = 'none';
+        this.activeDerail = null;
 
+        this.elves.reset();
         this.wheel.setDerailTransform(null);
         this.wheel.setSpinAngle(update.spinAngle, update.angularVelocity, 1 / 60);
         this.wheel.setPhase(update.phase, update.tensionFactor);
@@ -1474,6 +1581,8 @@ class ChristmasWheelApp {
       this.currentSpinAngle = finalUpdate.spinAngle;
       this.currentAngularVelocity = 0;
       this.derailStage = 'none';
+      this.activeDerail = null;
+      this.elves.reset();
       this.wheel.setDerailTransform(null);
       this.wheel.setSpinAngle(finalUpdate.spinAngle, 0, 1 / 60);
     }
@@ -1602,6 +1711,7 @@ class ChristmasWheelApp {
     this.overlay.dispose();
     this.audio.dispose();
     this.fx.dispose();
+    this.elves.dispose();
     this.giftBox.dispose();
     this.wheel.dispose();
     this.stage.dispose();

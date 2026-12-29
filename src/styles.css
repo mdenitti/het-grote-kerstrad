@@ -1263,8 +1263,20 @@ body {
   transition: background-color 260ms ease, border-color 260ms ease;
 }
 
+.kr-derail-card.is-elf-active {
+  background-color: #101f1c;
+  border-color: #46b588;
+}
+
 .kr-derail-card.is-recovering {
   background-color: #121a2b;
+  border-color: var(--gold-champagne);
+}
+
+.kr-derail-card.is-respin-ready {
+  pointer-events: auto;
+  padding: 24px 30px 26px;
+  background-color: var(--bg-panel);
   border-color: var(--gold-champagne);
 }
 
@@ -1280,7 +1292,12 @@ body {
   animation: kr-pulse-dot 0.7s ease-in-out infinite;
 }
 
-.kr-derail-card.is-recovering .kr-derail-dot {
+.kr-derail-card.is-elf-active .kr-derail-dot {
+  background-color: #54d9a2;
+}
+
+.kr-derail-card.is-recovering .kr-derail-dot,
+.kr-derail-card.is-respin-ready .kr-derail-dot {
   background-color: var(--gold-champagne);
 }
 
@@ -1292,7 +1309,12 @@ body {
   color: #f0b15a;
 }
 
-.kr-derail-card.is-recovering .kr-derail-eyebrow {
+.kr-derail-card.is-elf-active .kr-derail-eyebrow {
+  color: #7ee8bc;
+}
+
+.kr-derail-card.is-recovering .kr-derail-eyebrow,
+.kr-derail-card.is-respin-ready .kr-derail-eyebrow {
   color: var(--gold-champagne);
 }
 
@@ -1312,6 +1334,18 @@ body {
   font-weight: 500;
   color: var(--text-soft);
   line-height: 1.45;
+}
+
+.kr-derail-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 8px;
+  width: 100%;
+}
+
+.kr-respin-cta {
+  min-width: 260px;
 }
 
 /* ==========================================================================

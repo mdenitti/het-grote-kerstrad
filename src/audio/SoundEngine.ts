@@ -1944,6 +1944,422 @@ export class SoundEngine {
     }
   }
 
+  public playElfPeek(): void {
+    const ctx = this.getActiveContext();
+    if (!ctx || !this.sfxBus) {
+      return;
+    }
+    try {
+      const now = ctx.currentTime + 0.02;
+
+      // 1. Cute shy two-tone curious elf chirp ("oeh-huh?!")
+      const syllables: Array<{
+        offset: number;
+        dur: number;
+        fStart: number;
+        fEnd: number;
+        formant: number;
+        vol: number;
+      }> = [
+        { offset: 0.0, dur: 0.11, fStart: 640, fEnd: 780, formant: 1480, vol: 0.13 },
+        { offset: 0.135, dur: 0.17, fStart: 760, fEnd: 1260, formant: 1850, vol: 0.15 },
+      ];
+
+      for (const s of syllables) {
+        const start = now + s.offset;
+        const osc = ctx.createOscillator();
+        const over = ctx.createOscillator();
+        const bp = ctx.createBiquadFilter();
+        const gain = ctx.createGain();
+
+        osc.type = 'triangle';
+        over.type = 'sine';
+        osc.frequency.setValueAtTime(s.fStart, start);
+        osc.frequency.exponentialRampToValueAtTime(s.fEnd, start + s.dur);
+        over.frequency.setValueAtTime(s.fStart * 2, start);
+        over.frequency.exponentialRampToValueAtTime(s.fEnd * 2, start + s.dur);
+
+        bp.type = 'bandpass';
+        bp.frequency.setValueAtTime(s.formant, start);
+        bp.Q.setValueAtTime(1.8, start);
+
+        const overGain = ctx.createGain();
+        overGain.gain.setValueAtTime(0.26, start);
+
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.linearRampToValueAtTime(s.vol, start + 0.014);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + s.dur);
+
+        osc.connect(bp);
+        over.connect(overGain);
+        overGain.connect(bp);
+        bp.connect(gain);
+        gain.connect(this.sfxBus);
+        if (this.reverbSend) {
+          gain.connect(this.reverbSend);
+        }
+
+        osc.start(start);
+        over.start(start);
+        osc.stop(start + s.dur + 0.02);
+        over.stop(start + s.dur + 0.02);
+      }
+
+      // 2. Soft tiptoe sleigh-bell sparkle
+      if (this.whiteNoiseBuffer) {
+        [0.03, 0.24].forEach((offset, idx) => {
+          const start = now + offset;
+          const dur = 0.16;
+          const noise = ctx.createBufferSource();
+          noise.buffer = this.whiteNoiseBuffer!;
+          const bp = ctx.createBiquadFilter();
+          bp.type = 'bandpass';
+          bp.frequency.setValueAtTime(7000 + idx * 550, start);
+          bp.Q.setValueAtTime(3.0, start);
+          const g = ctx.createGain();
+          g.gain.setValueAtTime(0.0001, start);
+          g.gain.linearRampToValueAtTime(0.048, start + 0.024);
+          g.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+          noise.connect(bp);
+          bp.connect(g);
+          g.connect(this.sfxBus!);
+          if (this.reverbSend) {
+            g.connect(this.reverbSend);
+          }
+          noise.start(start, 0.15 + idx * 0.4, dur + 0.02);
+        });
+      }
+    } catch {
+      // Safe no-op
+    }
+  }
+
+  public playElfChatter(): void {
+    const ctx = this.getActiveContext();
+    if (!ctx || !this.sfxBus) {
+      return;
+    }
+    try {
+      const now = ctx.currentTime + 0.02;
+
+      // Playful rapid-fire animated elf discussion across 3 cute elf voices (~1.4s)
+      const chatterScript: Array<{
+        t: number;
+        dur: number;
+        f1: number;
+        f2: number;
+        formant: number;
+        pan: number;
+        vol: number;
+      }> = [
+        { t: 0.0, dur: 0.085, f1: 630, f2: 740, formant: 1450, pan: -0.35, vol: 0.12 },
+        { t: 0.1, dur: 0.07, f1: 720, f2: 660, formant: 1620, pan: -0.35, vol: 0.11 },
+        { t: 0.19, dur: 0.105, f1: 680, f2: 880, formant: 1750, pan: -0.32, vol: 0.13 },
+        { t: 0.34, dur: 0.08, f1: 860, f2: 1020, formant: 2100, pan: 0.36, vol: 0.12 },
+        { t: 0.44, dur: 0.075, f1: 980, f2: 840, formant: 1920, pan: 0.36, vol: 0.11 },
+        { t: 0.54, dur: 0.095, f1: 890, f2: 1120, formant: 2200, pan: 0.34, vol: 0.13 },
+        { t: 0.69, dur: 0.08, f1: 760, f2: 860, formant: 1680, pan: 0.02, vol: 0.12 },
+        { t: 0.79, dur: 0.07, f1: 830, f2: 740, formant: 1580, pan: 0.02, vol: 0.11 },
+        { t: 0.89, dur: 0.09, f1: 780, f2: 960, formant: 1900, pan: -0.25, vol: 0.12 },
+        { t: 1.02, dur: 0.08, f1: 940, f2: 1080, formant: 2150, pan: 0.3, vol: 0.12 },
+        { t: 1.14, dur: 0.13, f1: 700, f2: 920, formant: 1780, pan: -0.05, vol: 0.135 },
+      ];
+
+      for (const syl of chatterScript) {
+        const start = now + syl.t;
+        const osc = ctx.createOscillator();
+        const bp = ctx.createBiquadFilter();
+        const gain = ctx.createGain();
+
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(syl.f1, start);
+        osc.frequency.exponentialRampToValueAtTime(syl.f2, start + syl.dur);
+
+        bp.type = 'bandpass';
+        bp.frequency.setValueAtTime(syl.formant, start);
+        bp.Q.setValueAtTime(2.3, start);
+
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.linearRampToValueAtTime(syl.vol, start + 0.012);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + syl.dur);
+
+        const panner = this.createSafePanner(ctx, syl.pan);
+        osc.connect(bp);
+        bp.connect(gain);
+        if (panner) {
+          gain.connect(panner);
+          panner.connect(this.sfxBus);
+          if (this.reverbSend) {
+            panner.connect(this.reverbSend);
+          }
+        } else {
+          gain.connect(this.sfxBus);
+        }
+
+        osc.start(start);
+        osc.stop(start + syl.dur + 0.02);
+      }
+    } catch {
+      // Safe no-op
+    }
+  }
+
+  public playElfLightbulb(): void {
+    const ctx = this.getActiveContext();
+    if (!ctx || !this.sfxBus) {
+      return;
+    }
+    try {
+      const now = ctx.currentTime + 0.015;
+
+      // Crisp classic cartoon eureka "DING!" (C6 -> G6 sparkling chime)
+      this.playBellNote(ctx, 1046.5, now, 0.45, 0.11, -0.12);
+      this.playBellNote(ctx, 1567.98, now + 0.055, 1.05, 0.16, 0.12);
+
+      // Subtle crystalline sparkle overtone
+      const sparkle = ctx.createOscillator();
+      const sGain = ctx.createGain();
+      sparkle.type = 'sine';
+      sparkle.frequency.setValueAtTime(3135.96, now + 0.06);
+      sGain.gain.setValueAtTime(0.0001, now + 0.06);
+      sGain.gain.linearRampToValueAtTime(0.055, now + 0.072);
+      sGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.62);
+      sparkle.connect(sGain);
+      sGain.connect(this.sfxBus);
+      if (this.reverbSend) {
+        sGain.connect(this.reverbSend);
+      }
+      sparkle.start(now + 0.06);
+      sparkle.stop(now + 0.65);
+    } catch {
+      // Safe no-op
+    }
+  }
+
+  public playElfRepairTap(): void {
+    const ctx = this.getActiveContext();
+    if (!ctx || !this.sfxBus) {
+      return;
+    }
+    try {
+      const now = ctx.currentTime;
+      const jitter = randomRange(0.95, 1.06);
+
+      // 1. Comic wooden repair mallet TONK
+      const mallet = ctx.createOscillator();
+      const mGain = ctx.createGain();
+      mallet.type = 'triangle';
+      mallet.frequency.setValueAtTime(470 * jitter, now);
+      mallet.frequency.exponentialRampToValueAtTime(190 * jitter, now + 0.075);
+      mGain.gain.setValueAtTime(0.0001, now);
+      mGain.gain.linearRampToValueAtTime(0.32, now + 0.005);
+      mGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.1);
+      mallet.connect(mGain);
+      mGain.connect(this.sfxBus);
+      if (this.reverbSend) {
+        mGain.connect(this.reverbSend);
+      }
+      mallet.start(now);
+      mallet.stop(now + 0.115);
+
+      const knockBody = ctx.createOscillator();
+      const kbGain = ctx.createGain();
+      knockBody.type = 'sine';
+      knockBody.frequency.setValueAtTime(310 * jitter, now);
+      knockBody.frequency.exponentialRampToValueAtTime(135, now + 0.09);
+      kbGain.gain.setValueAtTime(0.0001, now);
+      kbGain.gain.linearRampToValueAtTime(0.24, now + 0.006);
+      kbGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.11);
+      knockBody.connect(kbGain);
+      kbGain.connect(this.sfxBus);
+      knockBody.start(now);
+      knockBody.stop(now + 0.125);
+
+      // 2. Metallic golden wrench CLINK-RATCHET triple click
+      const ratchetFreqs = [2260, 2640, 3140];
+      ratchetFreqs.forEach((freq, idx) => {
+        const start = now + 0.05 + idx * 0.032;
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq * jitter, start);
+        g.gain.setValueAtTime(0.0001, start);
+        g.gain.linearRampToValueAtTime(0.085 - idx * 0.012, start + 0.004);
+        g.gain.exponentialRampToValueAtTime(0.0001, start + 0.085);
+        osc.connect(g);
+        g.connect(this.sfxBus!);
+        if (this.reverbSend) {
+          g.connect(this.reverbSend);
+        }
+        osc.start(start);
+        osc.stop(start + 0.095);
+      });
+    } catch {
+      // Safe no-op
+    }
+  }
+
+  public playElfHeave(): void {
+    const ctx = this.getActiveContext();
+    if (!ctx || !this.sfxBus) {
+      return;
+    }
+    try {
+      const now = ctx.currentTime + 0.02;
+
+      // Playful 3-beat rhythmic elf effort ("hup... hup... HUP!")
+      const beats: Array<{
+        offset: number;
+        dur: number;
+        fStart: number;
+        fPeak: number;
+        fEnd: number;
+        vol: number;
+        finalLift: boolean;
+      }> = [
+        { offset: 0.0, dur: 0.15, fStart: 440, fPeak: 540, fEnd: 410, vol: 0.14, finalLift: false },
+        { offset: 0.36, dur: 0.15, fStart: 510, fPeak: 630, fEnd: 480, vol: 0.16, finalLift: false },
+        { offset: 0.72, dur: 0.24, fStart: 580, fPeak: 880, fEnd: 790, vol: 0.19, finalLift: true },
+      ];
+
+      for (const b of beats) {
+        const start = now + b.offset;
+        const osc = ctx.createOscillator();
+        const bp = ctx.createBiquadFilter();
+        const gain = ctx.createGain();
+
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(b.fStart, start);
+        osc.frequency.exponentialRampToValueAtTime(b.fPeak, start + b.dur * 0.55);
+        osc.frequency.exponentialRampToValueAtTime(b.fEnd, start + b.dur);
+
+        bp.type = 'bandpass';
+        bp.frequency.setValueAtTime(b.finalLift ? 1650 : 1220, start);
+        bp.Q.setValueAtTime(1.9, start);
+
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.linearRampToValueAtTime(b.vol, start + 0.016);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + b.dur);
+
+        osc.connect(bp);
+        bp.connect(gain);
+        gain.connect(this.sfxBus);
+        if (this.reverbSend) {
+          gain.connect(this.reverbSend);
+        }
+        osc.start(start);
+        osc.stop(start + b.dur + 0.02);
+
+        // Soft rhythmic foot-brace thump on each beat
+        const thump = ctx.createOscillator();
+        const tGain = ctx.createGain();
+        thump.type = 'sine';
+        thump.frequency.setValueAtTime(b.finalLift ? 130 : 105, start);
+        thump.frequency.exponentialRampToValueAtTime(52, start + 0.09);
+        tGain.gain.setValueAtTime(0.0001, start);
+        tGain.gain.linearRampToValueAtTime(b.finalLift ? 0.2 : 0.12, start + 0.01);
+        tGain.gain.exponentialRampToValueAtTime(0.0001, start + 0.11);
+        thump.connect(tGain);
+        tGain.connect(this.sfxBus);
+        thump.start(start);
+        thump.stop(start + 0.12);
+
+        if (b.finalLift) {
+          this.playBellNote(ctx, 880, start + 0.08, 0.45, 0.075, -0.2);
+          this.playBellNote(ctx, 1174.66, start + 0.14, 0.55, 0.085, 0.2);
+        }
+      }
+    } catch {
+      // Safe no-op
+    }
+  }
+
+  public playElfCheer(): void {
+    const ctx = this.getActiveContext();
+    if (!ctx || !this.sfxBus) {
+      return;
+    }
+    try {
+      const now = ctx.currentTime + 0.02;
+
+      // 1. Joyous tiny high-pitched elf "Jeeej!" triad voices sweeping upward
+      const cheerVoices = [
+        { f1: 680, f2: 1174.66, pan: -0.32, offset: 0.0 },
+        { f1: 820, f2: 1479.98, pan: 0.0, offset: 0.03 },
+        { f1: 960, f2: 1760.0, pan: 0.32, offset: 0.055 },
+      ];
+
+      for (const v of cheerVoices) {
+        const start = now + v.offset;
+        const dur = 0.34;
+        const osc = ctx.createOscillator();
+        const bp = ctx.createBiquadFilter();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(v.f1, start);
+        osc.frequency.exponentialRampToValueAtTime(v.f2, start + 0.16);
+        osc.frequency.setValueAtTime(v.f2, start + dur);
+
+        bp.type = 'bandpass';
+        bp.frequency.setValueAtTime(2150, start);
+        bp.Q.setValueAtTime(1.7, start);
+
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.linearRampToValueAtTime(0.11, start + 0.018);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+
+        const pan = this.createSafePanner(ctx, v.pan);
+        osc.connect(bp);
+        bp.connect(gain);
+        if (pan) {
+          gain.connect(pan);
+          pan.connect(this.sfxBus);
+          if (this.reverbSend) {
+            pan.connect(this.reverbSend);
+          }
+        } else {
+          gain.connect(this.sfxBus);
+        }
+        osc.start(start);
+        osc.stop(start + dur + 0.02);
+      }
+
+      // 2. Ascending bright festive chime fanfare (D6 -> F#6 -> A6 -> D7)
+      const cheerBells = [1174.66, 1479.98, 1760.0, 2349.32];
+      cheerBells.forEach((freq, idx) => {
+        const t = now + 0.04 + idx * 0.068;
+        this.playBellNote(ctx, freq, t, 0.85, 0.095, (idx - 1.5) * 0.28);
+      });
+
+      // 3. Happy rounded sleigh-bell jingle
+      if (this.whiteNoiseBuffer) {
+        [0.08, 0.28].forEach((offset, idx) => {
+          const start = now + offset;
+          const dur = 0.22;
+          const noise = ctx.createBufferSource();
+          noise.buffer = this.whiteNoiseBuffer!;
+          const bp = ctx.createBiquadFilter();
+          bp.type = 'bandpass';
+          bp.frequency.setValueAtTime(7200 + idx * 450, start);
+          bp.Q.setValueAtTime(2.6, start);
+          const g = ctx.createGain();
+          g.gain.setValueAtTime(0.0001, start);
+          g.gain.linearRampToValueAtTime(0.065, start + 0.028);
+          g.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+          noise.connect(bp);
+          bp.connect(g);
+          g.connect(this.sfxBus!);
+          if (this.reverbSend) {
+            g.connect(this.reverbSend);
+          }
+          noise.start(start, 0.25 + idx * 0.3, dur + 0.02);
+        });
+      }
+    } catch {
+      // Safe no-op
+    }
+  }
+
   public dispose(): void {
     if (this.disposed) {
       return;
