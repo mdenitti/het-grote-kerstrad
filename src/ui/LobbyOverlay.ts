@@ -1100,7 +1100,16 @@ export class LobbyOverlay {
       this.derailEyebrowEl.textContent = 'ELF-INSPECTIE';
       this.derailTitleEl.textContent = 'Inspecteren en overleggen...';
       this.derailSubEl.textContent =
-        'De technische kerstdienst bespreekt het herstelplan!';
+        'De technische kerstdienst bekijkt de schade en besluit te bellen!';
+      return;
+    }
+
+    if (stage === 'elf_call') {
+      this.derailCardEl.classList.add('is-elf-active');
+      this.derailEyebrowEl.textContent = 'KERST-HELPDESK';
+      this.derailTitleEl.textContent = 'De elfjes bellen de helpdesk!';
+      this.derailSubEl.textContent =
+        'Nummer intikken... even bellen naar de Noordpool-servicedesk!';
       return;
     }
 
@@ -1128,6 +1137,10 @@ export class LobbyOverlay {
       this.derailSubEl.textContent = 'Druk op Spatie om opnieuw te draaien';
       this.derailActionsEl.classList.remove('is-hidden');
     }
+  }
+
+  public setDerailSubtitle(text: string): void {
+    this.derailSubEl.textContent = text;
   }
 
   public setRespinBadge(isRespin: boolean): void {

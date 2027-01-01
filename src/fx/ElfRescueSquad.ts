@@ -1,8 +1,17 @@
 import * as THREE from 'three';
 import type { DerailStage, DerailTransform } from '../types';
-import { WHEEL_CENTER } from '../types';
+import { WHEEL_CENTER, WHEEL_RADIUS } from '../types';
+import {
+  ELF_CALL_DIAL_END,
+  ELF_CALL_RING_END,
+  ELF_CALL_TALK_END,
+  ELF_REPAIR_HIT_PROGRESS,
+} from '../engine/SpinChoreographer';
 
-type BubbleKind = 'none' | 'question' | 'chatter' | 'lightbulb' | 'repair' | 'check';
+type BubbleKind = 'none' | 'question' | 'chatter' | 'phone' | 'lightbulb' | 'repair' | 'check';
+
+// Strict perimeter clearance around fallen wheel (outer mahogany barrel r = 2.94m -> +0.48m margin)
+const WHEEL_CRASH_CLEAR_RADIUS = 3.42;
 
 type ElfRole = 'chef' | 'inspector' | 'helper';
 
@@ -56,6 +65,7 @@ interface ElfRig {
   // Role props & floating comic speech bubble
   propRight: THREE.Group | null;
   propLeft: THREE.Group | null;
+  phoneProp: THREE.Group | null;
   bubbleSprite: THREE.Sprite;
   bubbleMat: THREE.SpriteMaterial;
   bubbleKind: BubbleKind;
@@ -99,15 +109,102 @@ function seededNoise(seed: number): number {
 }
 
 /**
- * Matches StageEnvironment's circular tiered stage height smoothly so elf boots
- * always rest cleanly on the deck, steps, or snow without floating or sinking.
+ * Matches StageEnvironment's circular tiered stage + outer snow terrain height smoothly
+ * so elf boots always rest cleanly on the deck, steps, or snow without floating or sinking.
  */
 function getStageFloorY(x: number, z: number): number {
   const r = Math.hypot(x, z);
-  const step1 = smoothstep(5.25, 5.65, r);
-  const step2 = smoothstep(6.15, 6.55, r);
-  const step3 = smoothstep(7.3, 7.85, r);
-  return -(step1 * 0.26 + step2 * 0.24 + step3 * 0.21);
+  if (r <= 7.55) {
+    const step1 = smoothstep(5.25, 5.65, r);
+    const step2 = smoothstep(6.15, 6.55, r);
+    const step3 = smoothstep(7.25, 7.55, r);
+    return -(step1 * 0.265 + step2 * 0.24 + step3 * 0.21);
+  }
+  const outerMask = smoothstep(6.9, 11.8, r);
+  const drift =
+    Math.sin(x * 0.16 + 0.4) * Math.cos(z * 0.14 - 0.3) * 0.48 +
+    Math.sin(x * 0.08 - z * 0.09) * 0.52 +
+    Math.cos(r * 0.22) * 0.22;
+  const frontLow =
+    1.0 - smoothstep(2.0, 12.0, z) * (1.0 - smoothstep(6.0, 18.0, Math.abs(x))) * 0.72;
+  const backHills =
+    smoothstep(-12.0, -44.0, z) *
+    (2.6 + Math.sin(x * 0.075) * 1.9 + Math.cos(x * 0.042 + 1.1) * 2.2);
+  const sideHills =
+    smoothstep(18.0, 48.0, Math.abs(x)) * (1.6 + Math.sin(z * 0.085) * 1.1);
+  return (
+    -0.74 +
+    outerMask * (Math.max(-0.15, drift * 0.55 + 0.18) * frontLow + backHills + sideHills)
+  );
+}
+
+/**
+ * Guarantees a point (x, z) stays at least minR meters away from circle center (cx, cz).
+ */
+function clampOutsideCircle(
+  x: number,
+  z: number,
+  cx: number,
+  cz: number,
+  minR: number
+): [number, number] {
+  const dx = x - cx;
+  const dz = z - cz;
+  const d = Math.hypot(dx, dz);
+  if (d >= minR) {
+    return [x, z];
+  }
+  if (d < 1e-4) {
+    return [cx, cz + minR];
+  }
+  const s = minR / d;
+  return [cx + dx * s, cz + dz * s];
+}
+
+/**
+ * Interpolates smoothly from start to end while detouring along a circular perimeter
+ * outside minR around (cx, cz) so elves never walk through the wheel.
+ */
+function interpolateAroundCircle(
+  start: [number, number],
+  end: [number, number],
+  cx: number,
+  cz: number,
+  minR: number,
+  t: number
+): [number, number] {
+  const clampedT = clamp01(t);
+  const linX = THREE.MathUtils.lerp(start[0], end[0], clampedT);
+  const linZ = THREE.MathUtils.lerp(start[1], end[1], clampedT);
+  const dLin = Math.hypot(linX - cx, linZ - cz);
+
+  if (dLin >= minR) {
+    return [linX, linZ];
+  }
+
+  // Smooth polar arc detour keeping minimum radius strictly >= minR
+  const a0 = Math.atan2(start[1] - cz, start[0] - cx);
+  let dA = ((Math.atan2(end[1] - cz, end[0] - cx) - a0 + Math.PI) % (Math.PI * 2)) - Math.PI;
+  if (dA < -Math.PI) dA += Math.PI * 2;
+  const r0 = Math.max(minR, Math.hypot(start[0] - cx, start[1] - cz));
+  const r1 = Math.max(minR, Math.hypot(end[0] - cx, end[1] - cz));
+  const arcR = Math.max(minR + 0.08, THREE.MathUtils.lerp(r0, r1, clampedT));
+  const ang = a0 + dA * clampedT;
+  const ax = cx + Math.cos(ang) * arcR;
+  const az = cz + Math.sin(ang) * arcR;
+  return clampOutsideCircle(ax, az, cx, cz, minR);
+}
+
+/**
+ * Interpolates along a pure circular arc around (cx, cz) at radius r from angle a0 to a1.
+ */
+function pointOnCircle(
+  cx: number,
+  cz: number,
+  radius: number,
+  angle: number
+): [number, number] {
+  return [cx + Math.cos(angle) * radius, cz + Math.sin(angle) * radius];
 }
 
 /**
@@ -166,6 +263,7 @@ export class ElfRescueSquad {
     this.bubbleTextures = {
       question: this.createBubbleTexture('question'),
       chatter: this.createBubbleTexture('chatter'),
+      phone: this.createBubbleTexture('phone'),
       lightbulb: this.createBubbleTexture('lightbulb'),
       repair: this.createBubbleTexture('repair'),
       check: this.createBubbleTexture('check'),
@@ -285,7 +383,7 @@ export class ElfRescueSquad {
         clearcoat: 1.0,
         clearcoatRoughness: 0.03,
         transparent: true,
-        opacity: 0.22,
+        opacity: 0.14,
         depthWrite: false,
       })
     );
@@ -1003,6 +1101,39 @@ export class ElfRescueSquad {
       ctx.moveTo(cx - 52, cy - 32);
       ctx.lineTo(cx + 52, cy - 32);
       ctx.stroke();
+    } else if (kind === 'phone') {
+      // Crisp retro-handset icon + animated-looking emerald ringing wave arcs
+      ctx.save();
+      ctx.translate(cx - 12, cy + 8);
+      ctx.rotate(-0.62);
+      ctx.fillStyle = '#146e40';
+      ctx.strokeStyle = '#2a1810';
+      ctx.lineWidth = 6;
+      ctx.beginPath();
+      ctx.roundRect(-24, -52, 48, 30, 10);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.roundRect(-24, 22, 48, 30, 10);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.roundRect(-12, -30, 24, 60, 8);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+
+      // Ringing acoustic arcs on upper-right side of handset
+      ctx.strokeStyle = '#b9780f';
+      ctx.lineWidth = 8;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.arc(cx + 12, cy - 16, 26, -Math.PI * 0.42, Math.PI * 0.1);
+      ctx.stroke();
+      ctx.strokeStyle = '#a81c2e';
+      ctx.beginPath();
+      ctx.arc(cx + 12, cy - 16, 44, -Math.PI * 0.46, Math.PI * 0.14);
+      ctx.stroke();
     } else if (kind === 'lightbulb') {
       ctx.strokeStyle = '#b9780f';
       ctx.lineWidth = 7;
@@ -1214,10 +1345,10 @@ export class ElfRescueSquad {
         z += frontFactor * cheekBand * cheekSide * 0.022;
         x += Math.sign(x) * cheekBand * cheekSide * 0.012;
 
-        // Subtle recessed eye sockets so our multi-layer eyes nest naturally!
-        const eyeBand = Math.exp(-Math.pow((y - 0.028) / 0.038, 2));
-        const eyeSide = Math.exp(-Math.pow((Math.abs(x) - 0.068) / 0.038, 2));
-        z -= frontFactor * eyeBand * eyeSide * 0.02;
+        // Deeper recessed orbital eye sockets so our multi-layer eyes nest cleanly without hiding!
+        const eyeBand = Math.exp(-Math.pow((y - 0.026) / 0.044, 2));
+        const eyeSide = Math.exp(-Math.pow((Math.abs(x) - 0.068) / 0.044, 2));
+        z -= frontFactor * eyeBand * eyeSide * 0.026;
 
         // Gentle warm brow prominence above eyes
         const browBand = Math.exp(-Math.pow((y - 0.086) / 0.028, 2));
@@ -2019,11 +2150,17 @@ export class ElfRescueSquad {
     // Attach Blender-grade role-specific workshop props cleanly to forearm/hand
     let propRight: THREE.Group | null = null;
     let propLeft: THREE.Group | null = null;
+    let phoneProp: THREE.Group | null = null;
 
     if (role === 'chef') {
       propRight = this.buildForgedMechanicWrench();
       propRight.position.set(0, -0.2, 0.045);
       rightArm.elbow.add(propRight);
+
+      phoneProp = this.buildElfSmartphone();
+      phoneProp.position.set(0.02, -0.21, 0.085);
+      phoneProp.visible = false;
+      rightArm.elbow.add(phoneProp);
     } else if (role === 'inspector') {
       propRight = this.buildMagnifyingGlass();
       propRight.position.set(0, -0.2, 0.045);
@@ -2090,48 +2227,48 @@ export class ElfRescueSquad {
       })
     );
 
-    const scleraGeo = this.track(new THREE.SphereGeometry(0.04, 16, 14));
-    const irisDiscGeo = this.track(new THREE.CircleGeometry(0.0255, 20));
-    const corneaDomeGeo = this.track(new THREE.SphereGeometry(0.0422, 16, 12));
-    const catchMainGeo = this.track(new THREE.SphereGeometry(0.0072, 8, 6));
-    const catchSubGeo = this.track(new THREE.SphereGeometry(0.004, 6, 6));
+    const scleraGeo = this.track(new THREE.SphereGeometry(0.044, 18, 14));
+    const irisCapGeo = this.track(this.createCurvedIrisCapGeometry(0.0448, 0.58));
+    const corneaDomeGeo = this.track(new THREE.SphereGeometry(0.0462, 18, 12));
+    const catchMainGeo = this.track(new THREE.SphereGeometry(0.0078, 8, 6));
+    const catchSubGeo = this.track(new THREE.SphereGeometry(0.0044, 6, 6));
     const upperLidGeo = this.track(
-      new THREE.SphereGeometry(0.0435, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.52)
+      new THREE.SphereGeometry(0.0478, 18, 10, 0, Math.PI * 2, 0, Math.PI * 0.52)
     );
     const lowerLidGeo = this.track(
-      new THREE.SphereGeometry(0.043, 16, 8, 0, Math.PI * 2, Math.PI * 0.62, Math.PI * 0.38)
+      new THREE.SphereGeometry(0.0474, 18, 8, 0, Math.PI * 2, Math.PI * 0.64, Math.PI * 0.36)
     );
-    const lashRimGeo = this.track(new THREE.TorusGeometry(0.0435, 0.0045, 6, 16, Math.PI * 0.92));
+    const lashRimGeo = this.track(new THREE.TorusGeometry(0.0478, 0.0052, 6, 18, Math.PI * 0.92));
     const lashMat = this.track(new THREE.MeshStandardMaterial({ color: 0x22140f, roughness: 0.7 }));
 
     const buildEye = (
       side: -1 | 1
     ): { upperLid: THREE.Group; lowerLid: THREE.Group } => {
       const eyeGroup = new THREE.Group();
-      // Recessed cleanly into the sculpted orbital sockets with subtle Z flattening so
-      // sclera/cornea never poke past the cheek silhouette in 3/4 or side profile!
-      eyeGroup.position.set(side * 0.066, 0.028, 0.128);
-      eyeGroup.scale.set(1.0, 1.0, 0.84);
-      eyeGroup.rotation.y = side * 0.18;
+      // Positioned proudly in the recessed orbital socket so sclera, curved iris cap,
+      // pupil, and twin catchlights read unmistakably from both front and 3/4 angles!
+      eyeGroup.position.set(side * 0.068, 0.026, 0.148);
+      eyeGroup.scale.set(1.0, 1.0, 0.92);
+      eyeGroup.rotation.y = side * 0.22;
       headPivot.add(eyeGroup);
 
       const sclera = new THREE.Mesh(scleraGeo, this.scleraMat);
       eyeGroup.add(sclera);
 
-      const iris = new THREE.Mesh(irisDiscGeo, irisMat);
-      iris.position.set(0, 0, 0.0365);
+      // Curved spherical iris cap sits 0.8mm outside sclera (never occluded by sphere!)
+      const iris = new THREE.Mesh(irisCapGeo, irisMat);
       eyeGroup.add(iris);
 
       const cornea = new THREE.Mesh(corneaDomeGeo, this.corneaMat);
       eyeGroup.add(cornea);
 
-      // Twin crisp glossy specular catchlights
+      // Twin crisp glossy specular catchlights sitting cleanly outside the iris cap
       const catchMain = new THREE.Mesh(catchMainGeo, this.catchlightMat);
-      catchMain.position.set(0.011, 0.012, 0.0385);
+      catchMain.position.set(0.01, 0.012, 0.0436);
       eyeGroup.add(catchMain);
 
       const catchSub = new THREE.Mesh(catchSubGeo, this.catchlightMat);
-      catchSub.position.set(-0.01, -0.009, 0.039);
+      catchSub.position.set(-0.009, -0.008, 0.044);
       eyeGroup.add(catchSub);
 
       // Animated curved upper eyelid + dark eyelash rim
@@ -2143,7 +2280,7 @@ export class ElfRescueSquad {
       lash.rotation.x = Math.PI / 2;
       lash.rotation.z = Math.PI * 0.04;
       upperLid.add(lash);
-      upperLid.rotation.x = -0.52; // Naturally open at rest
+      upperLid.rotation.x = -0.64; // Wide expressive open Pixar eye at rest
       eyeGroup.add(upperLid);
 
       // Animated curved lower eyelid for warm cheerful squinting
@@ -2162,7 +2299,7 @@ export class ElfRescueSquad {
     // Articulated sculpted curved eyebrows in matching hair color!
     const buildBrow = (side: -1 | 1): THREE.Group => {
       const pivot = new THREE.Group();
-      pivot.position.set(side * 0.068, 0.088, 0.168);
+      pivot.position.set(side * 0.068, 0.092, 0.178);
       pivot.rotation.y = side * 0.2;
       headPivot.add(pivot);
 
@@ -2350,6 +2487,7 @@ export class ElfRescueSquad {
       blinkDuration: 0.16,
       propRight,
       propLeft,
+      phoneProp,
       bubbleSprite,
       bubbleMat,
       bubbleKind: 'none',
@@ -2363,6 +2501,147 @@ export class ElfRescueSquad {
   // =========================================================================
   // BLENDER-GRADE HERO PROPS
   // =========================================================================
+
+  /**
+   * Builds a curved spherical iris cap facing +Z with planar UV mapping so the
+   * iris texture wraps cleanly outside the sclera surface without z-fighting or occlusion.
+   */
+  private createCurvedIrisCapGeometry(radius: number, thetaLength: number): THREE.BufferGeometry {
+    const geo = new THREE.SphereGeometry(radius, 22, 12, 0, Math.PI * 2, 0, thetaLength);
+    geo.rotateX(Math.PI / 2);
+    const pos = geo.attributes.position as THREE.BufferAttribute;
+    const uv = geo.attributes.uv as THREE.BufferAttribute;
+    const maxR = Math.max(0.0001, radius * Math.sin(thetaLength));
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i);
+      const y = pos.getY(i);
+      uv.setXY(i, 0.5 + x / (2 * maxR), 0.5 + y / (2 * maxR));
+    }
+    uv.needsUpdate = true;
+    geo.computeVertexNormals();
+    return geo;
+  }
+
+  /**
+   * Miniature iPhone-style smartphone ("ElfPhone") for calling the North Pole Helpdesk.
+   * Features a brushed-gold/dark-titanium body, glowing Canvas2D active-call screen,
+   * and signature triple-lens rear camera module.
+   */
+  private buildElfSmartphone(): THREE.Group {
+    const g = new THREE.Group();
+
+    const bodyMat = this.track(
+      new THREE.MeshPhysicalMaterial({
+        color: 0x20242c,
+        metalness: 0.78,
+        roughness: 0.24,
+        clearcoat: 0.45,
+        clearcoatRoughness: 0.18,
+      })
+    );
+
+    const chassis = new THREE.Mesh(
+      this.track(new THREE.BoxGeometry(0.118, 0.228, 0.018)),
+      bodyMat
+    );
+    chassis.castShadow = true;
+    g.add(chassis);
+
+    // Subtle brushed-gold perimeter rim
+    const trim = new THREE.Mesh(
+      this.track(new THREE.BoxGeometry(0.124, 0.234, 0.012)),
+      this.brushedGoldMat
+    );
+    g.add(trim);
+
+    // Procedural active-call screen texture (toned so bloom never blows it out)
+    const sc = document.createElement('canvas');
+    sc.width = 160;
+    sc.height = 304;
+    const ctx = sc.getContext('2d')!;
+    const bg = ctx.createLinearGradient(0, 0, 0, 304);
+    bg.addColorStop(0, '#0f283e');
+    bg.addColorStop(1, '#091826');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, 160, 304);
+
+    // Dynamic Island pill at top of screen
+    ctx.fillStyle = '#05070b';
+    ctx.beginPath();
+    ctx.roundRect(52, 12, 56, 16, 8);
+    ctx.fill();
+
+    // Header text
+    ctx.fillStyle = '#f2d98c';
+    ctx.font = '800 13px "Plus Jakarta Sans", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('NOORDPOOL', 80, 62);
+    ctx.fillStyle = '#d9e8f5';
+    ctx.font = '700 14px "Plus Jakarta Sans", system-ui, sans-serif';
+    ctx.fillText('HELPDESK', 80, 82);
+
+    // Animated-looking audio waveform bars
+    ctx.fillStyle = '#38d388';
+    const bars = [14, 28, 42, 24, 38, 18, 30];
+    bars.forEach((h, idx) => {
+      ctx.beginPath();
+      ctx.roundRect(30 + idx * 15, 134 - h * 0.5, 8, h, 4);
+      ctx.fill();
+    });
+
+    // Emerald call circle + end-call hint
+    ctx.fillStyle = '#1b8a52';
+    ctx.beginPath();
+    ctx.arc(80, 224, 26, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#f4f8ff';
+    ctx.font = '900 12px sans-serif';
+    ctx.fillText('BEL', 80, 229);
+
+    const screenTex = this.track(new THREE.CanvasTexture(sc));
+    screenTex.colorSpace = THREE.SRGBColorSpace;
+    const screenMat = this.track(
+      new THREE.MeshBasicMaterial({
+        map: screenTex,
+        toneMapped: true,
+      })
+    );
+    const screenPlane = new THREE.Mesh(
+      this.track(new THREE.PlaneGeometry(0.106, 0.21)),
+      screenMat
+    );
+    screenPlane.position.z = 0.01;
+    g.add(screenPlane);
+
+    // Recognizable triple-lens rear iPhone camera bump
+    const camBump = new THREE.Mesh(
+      this.track(new THREE.BoxGeometry(0.056, 0.058, 0.008)),
+      bodyMat
+    );
+    camBump.position.set(-0.024, 0.072, -0.011);
+    g.add(camBump);
+
+    const lensGeo = this.track(new THREE.CylinderGeometry(0.011, 0.011, 0.006, 12));
+    lensGeo.rotateX(Math.PI / 2);
+    const lensMat = this.track(
+      new THREE.MeshStandardMaterial({ color: 0x101824, metalness: 0.92, roughness: 0.08 })
+    );
+    const lensPos: Array<[number, number]> = [
+      [-0.036, 0.084],
+      [-0.036, 0.06],
+      [-0.014, 0.072],
+    ];
+    for (const [lx, ly] of lensPos) {
+      const lens = new THREE.Mesh(lensGeo, lensMat);
+      lens.position.set(lx, ly, -0.015);
+      g.add(lens);
+    }
+
+    // Scale up slightly for clear hero readability from the 3/4 camera angle
+    g.scale.setScalar(1.32);
+    g.rotation.set(-Math.PI * 0.12, -0.35, 0.1);
+    return g;
+  }
 
   /**
    * Steampunk workshop brass goggles pushed onto Chef-Elf's hat cuff.
@@ -2725,7 +3004,7 @@ export class ElfRescueSquad {
     let rightBrowY = 0.088;
     let leftBrowRotZ = -0.1;
     let rightBrowRotZ = 0.1;
-    let upperLidRest = -0.52;
+    let upperLidRest = -0.64;
     let lowerLidSquint = 0.22;
     let mouthOpen = 0.0;
     let mouthWidth = 1.0;
@@ -2733,21 +3012,21 @@ export class ElfRescueSquad {
 
     switch (mood) {
       case 'curious': {
-        leftBrowY = 0.098;
-        rightBrowY = 0.084;
+        leftBrowY = 0.1;
+        rightBrowY = 0.088;
         leftBrowRotZ = -0.22;
         rightBrowRotZ = -0.06;
-        upperLidRest = -0.58;
+        upperLidRest = -0.68;
         mouthOpen = 0.12;
         mouthWidth = 0.82;
         break;
       }
       case 'confused': {
-        leftBrowY = 0.081;
-        rightBrowY = 0.084;
+        leftBrowY = 0.086;
+        rightBrowY = 0.088;
         leftBrowRotZ = 0.24;
         rightBrowRotZ = -0.22;
-        upperLidRest = -0.44;
+        upperLidRest = -0.54;
         lowerLidSquint = 0.12;
         mouthOpen = 0.06;
         mouthWidth = 0.75;
@@ -2758,34 +3037,34 @@ export class ElfRescueSquad {
         // Animated expressive chatter syllables & brow lifts!
         const talkSyllable = Math.pow(0.5 + 0.5 * Math.sin(elapsed * 18.5 + idx * 2.3), 1.5);
         const browAccent = Math.sin(elapsed * 7.2 + idx * 1.7) * 0.008;
-        leftBrowY = 0.093 + browAccent;
-        rightBrowY = 0.091 - browAccent * 0.4;
+        leftBrowY = 0.097 + browAccent;
+        rightBrowY = 0.095 - browAccent * 0.4;
         leftBrowRotZ = -0.14;
         rightBrowRotZ = 0.14;
-        upperLidRest = -0.54;
+        upperLidRest = -0.64;
         mouthOpen = 0.18 + talkSyllable * 0.68;
         mouthWidth = 0.86 + (1 - talkSyllable) * 0.22;
         break;
       }
       case 'eureka': {
         // Wide-eyed amazement + sky-high eyebrows + joyful "O!" mouth!
-        leftBrowY = 0.106;
-        rightBrowY = 0.106;
+        leftBrowY = 0.11;
+        rightBrowY = 0.11;
         leftBrowRotZ = -0.26;
         rightBrowRotZ = 0.26;
-        upperLidRest = -0.66;
+        upperLidRest = -0.74;
         mouthOpen = 0.82;
         mouthWidth = 0.72;
         break;
       }
       case 'focused': {
         // Determined angled workshop brows while hammering & cranking wrench
-        leftBrowY = 0.079;
-        rightBrowY = 0.079;
+        leftBrowY = 0.084;
+        rightBrowY = 0.084;
         leftBrowRotZ = 0.28;
         rightBrowRotZ = -0.28;
-        upperLidRest = -0.38;
-        lowerLidSquint = 0.06;
+        upperLidRest = -0.5;
+        lowerLidSquint = 0.08;
         mouthOpen = 0.08;
         mouthWidth = 0.84;
         lipCurve = -0.3;
@@ -2793,24 +3072,24 @@ export class ElfRescueSquad {
       }
       case 'effort': {
         // Strained heave face: squinted eyes + "O!" effort mouth!
-        leftBrowY = 0.078;
-        rightBrowY = 0.078;
+        leftBrowY = 0.083;
+        rightBrowY = 0.083;
         leftBrowRotZ = 0.22;
         rightBrowRotZ = -0.22;
-        upperLidRest = -0.32;
-        lowerLidSquint = -0.02;
+        upperLidRest = -0.44;
+        lowerLidSquint = 0.02;
         mouthOpen = 0.62 + Math.sin(elapsed * 12 + idx) * 0.15;
         mouthWidth = 0.74;
         break;
       }
       case 'happy': {
         // Cheerful high brows + warm squinting lower lids + big beaming grin!
-        leftBrowY = 0.102;
-        rightBrowY = 0.102;
+        leftBrowY = 0.106;
+        rightBrowY = 0.106;
         leftBrowRotZ = -0.2;
         rightBrowRotZ = 0.2;
-        upperLidRest = -0.58;
-        lowerLidSquint = -0.04;
+        upperLidRest = -0.68;
+        lowerLidSquint = -0.02;
         mouthOpen = 0.56;
         mouthWidth = 1.24;
         lipCurve = 1.35;
@@ -2821,7 +3100,7 @@ export class ElfRescueSquad {
     }
 
     const blend = 1 - Math.exp(-16 * dt);
-    const upperLidTarget = THREE.MathUtils.lerp(upperLidRest, 0.54, blinkClose);
+    const upperLidTarget = THREE.MathUtils.lerp(upperLidRest, 0.56, blinkClose);
     elf.leftUpperLid.rotation.x += (upperLidTarget - elf.leftUpperLid.rotation.x) * Math.min(1, dt * 32);
     elf.rightUpperLid.rotation.x += (upperLidTarget - elf.rightUpperLid.rotation.x) * Math.min(1, dt * 32);
     elf.leftLowerLid.rotation.x += (lowerLidSquint - elf.leftLowerLid.rotation.x) * blend;
@@ -2928,9 +3207,16 @@ export class ElfRescueSquad {
     return Math.atan2(toX - fromX, toZ - fromZ);
   }
 
-  private setPropsVisibility(elf: ElfRig, visible: boolean): void {
-    if (elf.propRight) elf.propRight.visible = visible;
-    if (elf.propLeft) elf.propLeft.visible = visible;
+  private setPropsVisibility(elf: ElfRig, visible: boolean, showPhone = false): void {
+    if (elf.phoneProp) {
+      elf.phoneProp.visible = showPhone;
+    }
+    if (elf.propRight) {
+      elf.propRight.visible = visible && !showPhone;
+    }
+    if (elf.propLeft) {
+      elf.propLeft.visible = visible;
+    }
   }
 
   // =========================================================================
@@ -3015,10 +3301,12 @@ export class ElfRescueSquad {
       this.updateElfPeek(safeDt, elapsed, p, dir, crashX, crashZ, instantSnap);
     } else if (stage === 'elf_inspect') {
       this.updateElfInspect(safeDt, elapsed, p, dir, crashX, crashZ, instantSnap);
+    } else if (stage === 'elf_call') {
+      this.updateElfCall(safeDt, elapsed, p, dir, crashX, crashZ, instantSnap);
     } else if (stage === 'elf_repair') {
       this.updateElfRepair(safeDt, elapsed, p, dir, crashX, crashZ, instantSnap);
     } else if (stage === 'elf_mount') {
-      this.updateElfMount(safeDt, elapsed, p, dir, wheelHubWorldPos, instantSnap);
+      this.updateElfMount(safeDt, elapsed, p, dir, derail, wheelHubWorldPos, instantSnap);
     }
   }
 
@@ -3121,10 +3409,9 @@ export class ElfRescueSquad {
 
   /**
    * Stage 2:
-   * - 0.00..0.35: Bouncy elf scurry straight to the crashed wheel
-   * - 0.35..0.62: Inspecting hub/rim with wrench & magnifying glass (3/4 hero angles!)
-   * - 0.62..1.00: Open-front theatrical horseshoe huddle talking animatedly ->
-   *               Chef-Elf facing 3/4 toward camera for the `💡` eureka lightbulb at 0.84!
+   * - 0.00..0.32: Bouncy elf scurry AROUND the wheel perimeter to front-inner rim stations
+   * - 0.32..0.64: Inspecting outer rim arc (r = 3.52m, strictly outside wheel!) with wrench & magnifying glass
+   * - 0.64..1.00: Open-front horseshoe huddle outside wheel deciding to call the helpdesk!
    */
   private updateElfInspect(
     dt: number,
@@ -3141,32 +3428,35 @@ export class ElfRescueSquad {
       [dir * 2.85, -1.85],
     ];
 
-    // Flattering 3/4 camera-visible stations with >= 0.30m clearance from the tilted wheel rim
+    // All 3 inspection stations sit cleanly OUTSIDE the fallen wheel (r = 3.54m > 2.94m barrel!)
+    // Polar angles facing front-inner (-dir, +Z) side toward camera
+    const inspectArcR = WHEEL_CRASH_CLEAR_RADIUS + 0.12; // 3.54m
+    const toWorldArc = (deg: number, r = inspectArcR): [number, number] => {
+      const a = THREE.MathUtils.degToRad(deg);
+      return [crashX - dir * Math.cos(a) * r, crashZ + Math.sin(a) * r];
+    };
+
     const inspectSpots: Array<[number, number]> = [
-      // Chef-Elf on inner-front side angled 3/4 toward wheel & camera
-      [crashX - dir * 1.42, crashZ + 1.72],
-      // Inspecteur-Elf front-center peering through magnifying glass
-      [crashX - dir * 0.22, crashZ + 1.78],
-      // Hulp-Elf on inner flank looking back & forth between empty stand and crashed wheel
-      [crashX - dir * 2.56, crashZ + 2.06],
+      toWorldArc(24), // Chef-Elf inner-front rim
+      toWorldArc(54), // Inspecteur-Elf front-center rim
+      toWorldArc(84), // Hulp-Elf outer-front rim
     ];
 
-    // Open-front horseshoe huddle arranged perpendicular to the 3/4 camera ray so all 3 faces
-    // and Chef-Elf's goggles + lightbulb eureka stay 100% unobstructed!
-    const huddleCx = crashX - dir * 1.38;
-    const huddleCz = crashZ + 2.02;
+    // Open-front horseshoe huddle strictly OUTSIDE the wheel (all spots r >= 3.92m from crashPos!)
+    const huddleCx = crashX - dir * 3.35;
+    const huddleCz = crashZ + 2.65;
     const huddleSpots: Array<[number, number]> = [
-      // Chef-Elf at center-back of horseshoe facing 3/4 toward camera & teammates!
-      [huddleCx, huddleCz - 0.32],
+      // Chef-Elf at center-back of horseshoe facing 3/4 toward camera & teammates
+      clampOutsideCircle(huddleCx, huddleCz - 0.25, crashX, crashZ, 3.85),
       // Inspecteur-Elf on camera-left wing angled 3/4 inward
-      [huddleCx - dir * 0.84, huddleCz + 0.16],
-      // Hulp-Elf shifted sideways along the horseshoe opening (out of Chef-Elf's camera ray!)
-      [huddleCx + dir * 0.96, huddleCz - 0.14],
+      clampOutsideCircle(huddleCx - dir * 0.88, huddleCz + 0.34, crashX, crashZ, 3.95),
+      // Hulp-Elf on camera-right wing (clear of Chef-Elf's face ray!)
+      clampOutsideCircle(huddleCx + dir * 0.94, huddleCz + 0.24, crashX, crashZ, 3.88),
     ];
 
     for (let i = 0; i < this.elves.length; i++) {
       const elf = this.elves[i];
-      this.setPropsVisibility(elf, true);
+      this.setPropsVisibility(elf, true, false);
 
       let x = inspectSpots[i][0];
       let z = inspectSpots[i][1];
@@ -3175,11 +3465,30 @@ export class ElfRescueSquad {
       let bubble: BubbleKind = 'none';
       let mood: FacialMood = 'curious';
 
-      if (p < 0.35) {
-        const t = easeInOutQuad(p / 0.35);
-        x = THREE.MathUtils.lerp(startSpots[i][0], inspectSpots[i][0], t);
-        z = THREE.MathUtils.lerp(startSpots[i][1], inspectSpots[i][1], t);
-        rotY = this.angleToward(startSpots[i][0], startSpots[i][1], inspectSpots[i][0], inspectSpots[i][1]);
+      if (p < 0.32) {
+        const t = easeInOutQuad(p / 0.32);
+        const pt = interpolateAroundCircle(
+          startSpots[i],
+          inspectSpots[i],
+          crashX,
+          crashZ,
+          WHEEL_CRASH_CLEAR_RADIUS + 0.06,
+          t
+        );
+        x = pt[0];
+        z = pt[1];
+        const nextPt = interpolateAroundCircle(
+          startSpots[i],
+          inspectSpots[i],
+          crashX,
+          crashZ,
+          WHEEL_CRASH_CLEAR_RADIUS + 0.06,
+          Math.min(1, t + 0.05)
+        );
+        rotY =
+          t < 0.94
+            ? this.angleToward(x, z, nextPt[0], nextPt[1])
+            : this.angleToward(x, z, crashX, crashZ);
 
         const stride = Math.sin(elapsed * 18 + i * 2.1);
         hop = Math.abs(stride) * 0.14;
@@ -3196,119 +3505,99 @@ export class ElfRescueSquad {
         elf.headPivot.rotation.set(-0.06, 0, 0);
         bubble = 'question';
         mood = 'curious';
-      } else if (p < 0.62) {
-        const sub = (p - 0.35) / 0.27;
-        // Cheat orientations gently toward camera side (+Z / -dir) so sculpted faces read crisply!
+      } else if (p < 0.64) {
+        const sub = (p - 0.32) / 0.32;
         if (elf.role === 'inspector') {
-          const arcShift = Math.sin(sub * Math.PI) * 0.32 * dir;
-          x = inspectSpots[i][0] + arcShift;
-          z = inspectSpots[i][1] + Math.cos(sub * Math.PI * 2) * 0.1;
-          rotY = this.angleToward(x, z, crashX - dir * 0.6, crashZ + 0.55);
-          elf.bodyPivot.rotation.set(0.24, 0, 0);
+          // Walks gracefully along the outer circular perimeter arc (NEVER through the wheel!)
+          const deg = 54 + Math.sin(sub * Math.PI * 1.5) * 16;
+          const pt = toWorldArc(deg, inspectArcR + 0.08);
+          x = pt[0];
+          z = pt[1];
+          rotY = this.angleToward(x, z, crashX - dir * 0.5, crashZ + 0.65);
+          elf.bodyPivot.rotation.set(0.2, 0, 0);
           elf.rightArmPivot.rotation.set(-1.12 + Math.sin(elapsed * 5) * 0.12, -0.2, -0.15);
           elf.rightElbowPivot.rotation.x = -0.52;
           elf.leftArmPivot.rotation.set(-0.62, 0.22, 0.24);
           elf.leftElbowPivot.rotation.x = -0.68;
-          elf.headPivot.rotation.set(-0.1, Math.sin(elapsed * 4.5) * 0.24, 0.14);
+          elf.headPivot.rotation.set(-0.08, Math.sin(elapsed * 4.5) * 0.22, 0.14);
           mood = 'curious';
         } else if (elf.role === 'chef') {
-          rotY = this.angleToward(x, z, crashX, crashZ + 0.85);
-          elf.bodyPivot.rotation.set(0.22, 0, Math.sin(elapsed * 3.2) * 0.08);
+          const deg = 24 + Math.sin(sub * Math.PI) * 10;
+          const pt = toWorldArc(deg, inspectArcR);
+          x = pt[0];
+          z = pt[1];
+          rotY = this.angleToward(x, z, crashX, crashZ + 1.0);
+          elf.bodyPivot.rotation.set(0.18, 0, Math.sin(elapsed * 3.2) * 0.08);
           elf.rightArmPivot.rotation.set(-0.82 + Math.sin(elapsed * 4.2) * 0.16, 0, -0.22);
           elf.rightElbowPivot.rotation.x = -0.58;
           elf.leftArmPivot.rotation.set(-0.55, 0.15, 0.38);
           elf.leftElbowPivot.rotation.x = -0.75;
-          elf.headPivot.rotation.set(-0.08, Math.sin(elapsed * 3.6) * 0.26, Math.sin(elapsed * 3.2) * 0.22);
+          elf.headPivot.rotation.set(-0.06, Math.sin(elapsed * 3.6) * 0.24, Math.sin(elapsed * 3.2) * 0.2);
           mood = 'confused';
         } else {
           const lookAtStand = Math.sin(sub * Math.PI * 3.0) > 0;
           rotY = lookAtStand
             ? this.angleToward(x, z, WHEEL_CENTER.x, WHEEL_CENTER.z + 2.5)
-            : this.angleToward(x, z, crashX, crashZ + 0.8);
+            : this.angleToward(x, z, crashX, crashZ + 0.9);
           elf.bodyPivot.rotation.set(0.08, 0, 0);
           elf.leftArmPivot.rotation.set(-1.65 + Math.sin(elapsed * 10) * 0.12, 0, 0.35);
           elf.leftElbowPivot.rotation.x = -1.15;
           elf.rightArmPivot.rotation.set(-0.32, 0, -0.22);
           elf.rightElbowPivot.rotation.x = -0.35;
-          elf.headPivot.rotation.set(-0.06, Math.sin(elapsed * 5.2) * 0.34, 0.12);
+          elf.headPivot.rotation.set(-0.06, Math.sin(elapsed * 5.2) * 0.32, 0.12);
           mood = 'confused';
         }
-        elf.leftLegPivot.rotation.x = 0;
-        elf.rightLegPivot.rotation.x = 0;
-        elf.leftKneePivot.rotation.x = 0;
-        elf.rightKneePivot.rotation.x = 0;
+        const stride = elf.role === 'inspector' ? Math.sin(elapsed * 10) * 0.45 : 0;
+        elf.leftLegPivot.rotation.x = stride;
+        elf.rightLegPivot.rotation.x = -stride;
+        elf.leftKneePivot.rotation.x = Math.max(0, -stride) * 0.4;
+        elf.rightKneePivot.rotation.x = Math.max(0, stride) * 0.4;
         elf.bodyPivot.position.y = 0;
         bubble = 'question';
       } else {
-        const gatherT = easeInOutQuad(clamp01((p - 0.62) / 0.12));
-        x = THREE.MathUtils.lerp(inspectSpots[i][0], huddleSpots[i][0], gatherT);
-        z = THREE.MathUtils.lerp(inspectSpots[i][1], huddleSpots[i][1], gatherT);
+        const gatherT = easeInOutQuad(clamp01((p - 0.64) / 0.14));
+        const pt = interpolateAroundCircle(
+          inspectSpots[i],
+          huddleSpots[i],
+          crashX,
+          crashZ,
+          WHEEL_CRASH_CLEAR_RADIUS + 0.08,
+          gatherT
+        );
+        x = pt[0];
+        z = pt[1];
 
-        const isEureka = p >= 0.84;
-        if (!isEureka) {
-          // Open-front horseshoe huddle: Chef faces +Z/+dir toward camera & teammates!
-          rotY =
-            i === 0
-              ? this.angleToward(x, z, huddleCx + dir * 0.35, huddleCz + 0.95)
-              : this.angleToward(x, z, huddleSpots[0][0], huddleSpots[0][1] + 0.35);
-          const talkPhase = elapsed * 12 + i * 2.2;
-          const nod = Math.sin(talkPhase) * 0.16;
-          const gesture = Math.sin(elapsed * 9.5 + i * 1.8);
-          hop = gatherT < 0.99 ? Math.abs(Math.sin(elapsed * 16 + i)) * 0.08 : Math.abs(Math.sin(talkPhase * 0.5)) * 0.035;
+        // Open-front horseshoe huddle discussing the issue & deciding to call the helpdesk!
+        rotY =
+          i === 0
+            ? this.angleToward(x, z, huddleCx - dir * 1.15, huddleCz + 3.2)
+            : this.angleToward(x, z, huddleSpots[0][0], huddleSpots[0][1] + 0.45);
+        const talkPhase = elapsed * 12 + i * 2.2;
+        const nod = Math.sin(talkPhase) * 0.16;
+        const gesture = Math.sin(elapsed * 9.5 + i * 1.8);
+        hop =
+          gatherT < 0.99
+            ? Math.abs(Math.sin(elapsed * 16 + i)) * 0.08
+            : Math.abs(Math.sin(talkPhase * 0.5)) * 0.035;
 
-          elf.bodyPivot.position.y = 0;
-          elf.bodyPivot.rotation.set(0.14, 0, Math.sin(elapsed * 6 + i) * 0.05);
-          elf.leftLegPivot.rotation.x = gatherT < 0.99 ? gesture * 0.5 : 0;
-          elf.rightLegPivot.rotation.x = gatherT < 0.99 ? -gesture * 0.5 : 0;
-          elf.leftKneePivot.rotation.x = gatherT < 0.99 ? Math.max(0, -gesture) * 0.45 : 0;
-          elf.rightKneePivot.rotation.x = gatherT < 0.99 ? Math.max(0, gesture) * 0.45 : 0;
-          elf.leftArmPivot.rotation.set(-0.85 + gesture * 0.38, 0.25, 0.35);
-          elf.rightArmPivot.rotation.set(-0.9 - gesture * 0.38, -0.25, -0.35);
-          elf.leftElbowPivot.rotation.x = -0.68 - gesture * 0.22;
-          elf.rightElbowPivot.rotation.x = -0.68 + gesture * 0.22;
-          elf.headPivot.rotation.set(nod, Math.sin(elapsed * 5 + i) * 0.22, Math.cos(elapsed * 4.5 + i) * 0.1);
-          bubble = i === 0 || i === 1 ? 'chatter' : 'none';
-          mood = 'talking';
-        } else {
-          // EUREKA at 0.84! Chef-Elf faces 3/4 toward camera with raised wrench & glowing lightbulb!
-          const eurekaT = clamp01((p - 0.84) / 0.16);
-          if (elf.role === 'chef') {
-            rotY = this.angleToward(x, z, huddleCx + dir * 0.85, huddleCz + 1.65);
-            hop = Math.sin(clamp01(eurekaT * 2.2) * Math.PI) * 0.28;
-            elf.bodyPivot.position.y = 0;
-            elf.bodyPivot.rotation.set(-0.08, 0, 0);
-            elf.rightArmPivot.rotation.set(-2.55, 0, -0.28);
-            elf.rightElbowPivot.rotation.x = -0.18;
-            elf.leftArmPivot.rotation.set(-1.35, 0, 0.45);
-            elf.leftElbowPivot.rotation.x = -0.45;
-            elf.headPivot.rotation.set(-0.1, 0, 0);
-            bubble = 'lightbulb';
-            mood = 'eureka';
-          } else {
-            rotY =
-              eurekaT < 0.55
-                ? this.angleToward(x, z, huddleSpots[0][0], huddleSpots[0][1])
-                : this.angleToward(x, z, crashX, crashZ + 0.6);
-            hop = Math.abs(Math.sin(elapsed * 11 + i)) * 0.12;
-            elf.bodyPivot.position.y = 0;
-            elf.bodyPivot.rotation.set(0.04, 0, 0);
-            elf.leftArmPivot.rotation.set(-2.05 + Math.sin(elapsed * 12) * 0.22, 0, 0.42);
-            elf.rightArmPivot.rotation.set(-2.05 - Math.sin(elapsed * 12) * 0.22, 0, -0.42);
-            elf.leftElbowPivot.rotation.x = -0.3;
-            elf.rightElbowPivot.rotation.x = -0.3;
-            elf.headPivot.rotation.set(Math.sin(elapsed * 14) * 0.18, 0, 0);
-            bubble = 'none';
-            mood = 'happy';
-          }
-          elf.leftLegPivot.rotation.x = 0;
-          elf.rightLegPivot.rotation.x = 0;
-          elf.leftKneePivot.rotation.x = 0;
-          elf.rightKneePivot.rotation.x = 0;
-        }
+        elf.bodyPivot.position.y = 0;
+        elf.bodyPivot.rotation.set(0.12, 0, Math.sin(elapsed * 6 + i) * 0.05);
+        elf.leftLegPivot.rotation.x = gatherT < 0.99 ? gesture * 0.5 : 0;
+        elf.rightLegPivot.rotation.x = gatherT < 0.99 ? -gesture * 0.5 : 0;
+        elf.leftKneePivot.rotation.x = gatherT < 0.99 ? Math.max(0, -gesture) * 0.45 : 0;
+        elf.rightKneePivot.rotation.x = gatherT < 0.99 ? Math.max(0, gesture) * 0.45 : 0;
+        elf.leftArmPivot.rotation.set(-0.85 + gesture * 0.38, 0.25, 0.35);
+        elf.rightArmPivot.rotation.set(-0.9 - gesture * 0.38, -0.25, -0.35);
+        elf.leftElbowPivot.rotation.x = -0.68 - gesture * 0.22;
+        elf.rightElbowPivot.rotation.x = -0.68 + gesture * 0.22;
+        elf.headPivot.rotation.set(nod, Math.sin(elapsed * 5 + i) * 0.2, Math.cos(elapsed * 4.5 + i) * 0.1);
+        bubble = i === 0 || i === 1 ? 'chatter' : 'none';
+        mood = p > 0.88 && i === 0 ? 'confused' : 'talking';
       }
 
-      const floorY = getStageFloorY(x, z);
-      this.applyPose(elf, x, floorY + hop, z, rotY, instant, dt);
+      const safePt = clampOutsideCircle(x, z, crashX, crashZ, WHEEL_CRASH_CLEAR_RADIUS);
+      const floorY = getStageFloorY(safePt[0], safePt[1]);
+      this.applyPose(elf, safePt[0], floorY + hop, safePt[1], rotY, instant, dt);
       this.updateFacialActing(elf, mood, dt, elapsed, i);
       this.updateHatSpring(elf, dt, elapsed, i);
       this.setElfBubble(elf, bubble, dt, elapsed, i, instant);
@@ -3316,8 +3605,231 @@ export class ElfRescueSquad {
   }
 
   /**
-   * Stage 3: Elves actively repair the crashed wheel with open 3/4 angles so
-   * faces, tools, clipboard, and 4 synchronized mallet whacks (0.16, 0.40, 0.64, 0.88) shine!
+   * Stage 3 (NEW - 27.0s): Helpdesk Phone Call!
+   * - dial (0..ELF_CALL_DIAL_END): Chef taps numbers on glowing ElfPhone
+   * - ring (ELF_CALL_DIAL_END..ELF_CALL_RING_END): Raises phone to ear, bounces to iPhone ringtone
+   * - talk (ELF_CALL_RING_END..ELF_CALL_TALK_END): ~19.2s lively elf-brabbel phone consultation
+   * - eureka (ELF_CALL_TALK_END..1.0): Hangs up, reveals wrench, jumps with lightbulb!
+   */
+  private updateElfCall(
+    dt: number,
+    elapsed: number,
+    p: number,
+    dir: 1 | -1,
+    crashX: number,
+    crashZ: number,
+    instant: boolean
+  ): void {
+    const huddleCx = crashX - dir * 3.35;
+    const huddleCz = crashZ + 2.65;
+    const baseSpots: Array<[number, number]> = [
+      clampOutsideCircle(huddleCx, huddleCz - 0.25, crashX, crashZ, 3.85),
+      clampOutsideCircle(huddleCx - dir * 0.88, huddleCz + 0.34, crashX, crashZ, 3.95),
+      clampOutsideCircle(huddleCx + dir * 0.94, huddleCz + 0.24, crashX, crashZ, 3.88),
+    ];
+
+    const isDial = p < ELF_CALL_DIAL_END;
+    const isRing = p >= ELF_CALL_DIAL_END && p < ELF_CALL_RING_END;
+    const isTalk = p >= ELF_CALL_RING_END && p < ELF_CALL_TALK_END;
+    const isEureka = p >= ELF_CALL_TALK_END;
+
+    // Approximate active conversation speaker window inside the ~19.2s call (0..1 normalized talkT)
+    const talkT = isTalk
+      ? clamp01((p - ELF_CALL_RING_END) / (ELF_CALL_TALK_END - ELF_CALL_RING_END))
+      : 0;
+    const talkSec = talkT * 19.2;
+    const chefSpeaking =
+      (talkSec >= 1.72 && talkSec < 3.65) ||
+      (talkSec >= 5.75 && talkSec < 7.45) ||
+      (talkSec >= 15.15 && talkSec < 16.55) ||
+      (talkSec >= 18.0 && talkSec <= 19.2);
+    const inspectorSpeaking = talkSec >= 7.62 && talkSec < 8.65;
+    const helperSpeaking = talkSec >= 11.65 && talkSec < 12.6;
+
+    for (let i = 0; i < this.elves.length; i++) {
+      const elf = this.elves[i];
+      const showPhone = elf.role === 'chef' && !isEureka;
+      this.setPropsVisibility(elf, true, showPhone);
+
+      let x = baseSpots[i][0];
+      let z = baseSpots[i][1];
+      let hop = 0;
+      let rotY = this.angleToward(x, z, huddleCx - dir * 1.45, huddleCz + 3.65);
+      let mood: FacialMood = 'curious';
+      let bubble: BubbleKind = 'none';
+
+      if (elf.role === 'chef') {
+        if (isDial) {
+          // Holding phone in front of chest & tapping keypad with left gloved hand
+          const tap = Math.sin(elapsed * 22);
+          elf.bodyPivot.position.y = 0;
+          elf.bodyPivot.rotation.set(0.14, 0, 0);
+          elf.rightArmPivot.rotation.set(-1.18, -0.22, -0.18);
+          elf.rightElbowPivot.rotation.x = -0.68;
+          elf.leftArmPivot.rotation.set(-1.12 + tap * 0.14, 0.34, 0.18);
+          elf.leftElbowPivot.rotation.x = -0.78 - tap * 0.12;
+          elf.headPivot.rotation.set(0.18, 0, 0);
+          elf.leftLegPivot.rotation.x = 0;
+          elf.rightLegPivot.rotation.x = 0;
+          elf.leftKneePivot.rotation.x = 0;
+          elf.rightKneePivot.rotation.x = 0;
+          mood = 'focused';
+          bubble = 'phone';
+        } else if (isRing) {
+          // Holding ElfPhone against right ear, bouncing impatiently to the iPhone marimba ringtone!
+          const bounce = Math.abs(Math.sin(elapsed * 9.5));
+          hop = bounce * 0.08;
+          elf.bodyPivot.position.y = 0;
+          elf.bodyPivot.rotation.set(-0.04, 0, Math.sin(elapsed * 5.2) * 0.08);
+          elf.rightArmPivot.rotation.set(-2.35, -0.35, -0.32);
+          elf.rightElbowPivot.rotation.x = -0.95;
+          elf.leftArmPivot.rotation.set(-0.42, 0.1, 0.42);
+          elf.leftElbowPivot.rotation.x = -0.58;
+          elf.headPivot.rotation.set(-0.05, Math.sin(elapsed * 3.8) * 0.16, 0.18);
+          elf.leftLegPivot.rotation.x = 0;
+          elf.rightLegPivot.rotation.x = 0;
+          elf.leftKneePivot.rotation.x = 0;
+          elf.rightKneePivot.rotation.x = 0;
+          mood = 'curious';
+          bubble = 'phone';
+        } else if (isTalk) {
+          // Gentle pacing strictly outside wheel rim while holding phone to ear!
+          const paceOffset = Math.sin(talkT * Math.PI * 3.2) * 0.28;
+          const paced = clampOutsideCircle(
+            baseSpots[0][0] - dir * paceOffset * 0.65,
+            baseSpots[0][1] + Math.cos(talkT * Math.PI * 3.2) * 0.18,
+            crashX,
+            crashZ,
+            3.62
+          );
+          x = paced[0];
+          z = paced[1];
+          rotY = this.angleToward(
+            x,
+            z,
+            huddleCx - dir * 1.45 + Math.sin(talkT * 5) * 0.5,
+            huddleCz + 3.65
+          );
+          const stride = Math.sin(elapsed * 6.5) * 0.28;
+          hop = Math.abs(stride) * 0.04;
+          const gesture = Math.sin(elapsed * 10.5);
+
+          elf.bodyPivot.position.y = 0;
+          elf.bodyPivot.rotation.set(0.06, 0, Math.sin(elapsed * 3.5) * 0.06);
+          elf.rightArmPivot.rotation.set(-2.35, -0.35, -0.32);
+          elf.rightElbowPivot.rotation.x = -0.95;
+          elf.leftArmPivot.rotation.set(
+            chefSpeaking ? -1.05 + gesture * 0.35 : -0.45,
+            0.25,
+            0.35
+          );
+          elf.leftElbowPivot.rotation.x = chefSpeaking ? -0.65 - gesture * 0.25 : -0.5;
+          elf.headPivot.rotation.set(
+            chefSpeaking ? Math.sin(elapsed * 12) * 0.12 : Math.sin(elapsed * 4.5) * 0.14,
+            Math.sin(elapsed * 2.8) * 0.14,
+            0.16
+          );
+          elf.leftLegPivot.rotation.x = stride;
+          elf.rightLegPivot.rotation.x = -stride;
+          elf.leftKneePivot.rotation.x = Math.max(0, -stride) * 0.35;
+          elf.rightKneePivot.rotation.x = Math.max(0, stride) * 0.35;
+          mood = chefSpeaking ? 'talking' : talkSec > 16.5 ? 'happy' : 'curious';
+          bubble = 'phone';
+        } else {
+          // Hang-up + EUREKA lightbulb! Wrench pops back out!
+          const eurekaT = clamp01((p - ELF_CALL_TALK_END) / (1 - ELF_CALL_TALK_END));
+          hop = Math.sin(clamp01(eurekaT * 2.2) * Math.PI) * 0.28;
+          elf.bodyPivot.position.y = 0;
+          elf.bodyPivot.rotation.set(-0.08, 0, 0);
+          elf.rightArmPivot.rotation.set(-2.55, 0, -0.28);
+          elf.rightElbowPivot.rotation.x = -0.18;
+          elf.leftArmPivot.rotation.set(-1.35, 0, 0.45);
+          elf.leftElbowPivot.rotation.x = -0.45;
+          elf.headPivot.rotation.set(-0.1, 0, 0);
+          elf.leftLegPivot.rotation.x = 0;
+          elf.rightLegPivot.rotation.x = 0;
+          elf.leftKneePivot.rotation.x = 0;
+          elf.rightKneePivot.rotation.x = 0;
+          mood = 'eureka';
+          bubble = 'lightbulb';
+        }
+      } else if (elf.role === 'inspector') {
+        rotY = this.angleToward(x, z, huddleCx - dir * 0.35, huddleCz + 2.8);
+        if (isEureka) {
+          hop = Math.abs(Math.sin(elapsed * 11 + i)) * 0.14;
+          elf.leftArmPivot.rotation.set(-2.05 + Math.sin(elapsed * 12) * 0.22, 0, 0.42);
+          elf.rightArmPivot.rotation.set(-2.05 - Math.sin(elapsed * 12) * 0.22, 0, -0.42);
+          elf.leftElbowPivot.rotation.x = -0.3;
+          elf.rightElbowPivot.rotation.x = -0.3;
+          elf.bodyPivot.rotation.set(0.02, 0, 0);
+          elf.headPivot.rotation.set(Math.sin(elapsed * 14) * 0.16, 0, 0);
+          mood = 'happy';
+          bubble = 'none';
+        } else {
+          // Leaning in attentively checking clipboard notes while helpdesk talks!
+          const nod = Math.sin(elapsed * 4.8 + 1.0) * 0.14;
+          elf.bodyPivot.rotation.set(0.14, 0, -dir * 0.08);
+          elf.leftArmPivot.rotation.set(-0.92, 0.28, 0.22);
+          elf.leftElbowPivot.rotation.x = -0.68;
+          elf.rightArmPivot.rotation.set(
+            inspectorSpeaking ? -1.15 + Math.sin(elapsed * 14) * 0.2 : -0.62,
+            -0.18,
+            -0.18
+          );
+          elf.rightElbowPivot.rotation.x = -0.58;
+          elf.headPivot.rotation.set(nod, Math.sin(elapsed * 3.1) * 0.18, 0.08);
+          mood = inspectorSpeaking ? 'talking' : isDial ? 'curious' : 'confused';
+          bubble = inspectorSpeaking ? 'chatter' : 'none';
+        }
+        elf.leftLegPivot.rotation.x = 0;
+        elf.rightLegPivot.rotation.x = 0;
+        elf.leftKneePivot.rotation.x = 0;
+        elf.rightKneePivot.rotation.x = 0;
+        elf.bodyPivot.position.y = 0;
+      } else {
+        // Helper-Elf: eagerly listening, pointing at the fallen wheel, asking about the mallet!
+        rotY = this.angleToward(x, z, huddleCx - dir * 0.65, huddleCz + 3.0);
+        if (isEureka) {
+          hop = Math.abs(Math.sin(elapsed * 11 + i)) * 0.16;
+          elf.leftArmPivot.rotation.set(-2.05 - Math.sin(elapsed * 12) * 0.22, 0, 0.42);
+          elf.rightArmPivot.rotation.set(-2.05 + Math.sin(elapsed * 12) * 0.22, 0, -0.42);
+          elf.leftElbowPivot.rotation.x = -0.3;
+          elf.rightElbowPivot.rotation.x = -0.3;
+          elf.bodyPivot.rotation.set(0.02, 0, 0);
+          elf.headPivot.rotation.set(Math.sin(elapsed * 14) * 0.16, 0, 0);
+          mood = 'happy';
+          bubble = 'none';
+        } else {
+          const swing = helperSpeaking ? Math.sin(elapsed * 13) * 0.3 : 0;
+          elf.bodyPivot.rotation.set(0.1, 0, dir * 0.08);
+          elf.leftArmPivot.rotation.set(-1.35 + Math.sin(elapsed * 3.5) * 0.1, 0.15, 0.35);
+          elf.leftElbowPivot.rotation.x = -0.95;
+          elf.rightArmPivot.rotation.set(-0.85 + swing, -0.15, -0.22);
+          elf.rightElbowPivot.rotation.x = -0.5;
+          elf.headPivot.rotation.set(Math.sin(elapsed * 4.2 + 2) * 0.12, Math.sin(elapsed * 3.6) * 0.2, -0.1);
+          mood = helperSpeaking ? 'talking' : 'curious';
+          bubble = helperSpeaking ? 'chatter' : 'none';
+        }
+        elf.leftLegPivot.rotation.x = 0;
+        elf.rightLegPivot.rotation.x = 0;
+        elf.leftKneePivot.rotation.x = 0;
+        elf.rightKneePivot.rotation.x = 0;
+        elf.bodyPivot.position.y = 0;
+      }
+
+      const safePt = clampOutsideCircle(x, z, crashX, crashZ, WHEEL_CRASH_CLEAR_RADIUS);
+      const floorY = getStageFloorY(safePt[0], safePt[1]);
+      this.applyPose(elf, safePt[0], floorY + hop, safePt[1], rotY, instant, dt);
+      this.updateFacialActing(elf, mood, dt, elapsed, i);
+      this.updateHatSpring(elf, dt, elapsed, i);
+      this.setElfBubble(elf, bubble, dt, elapsed, i, instant);
+    }
+  }
+
+  /**
+   * Stage 4 (EXTENDED 10.0s): 3 distinct repair acts around the outer perimeter arc (r = 3.46m).
+   * Elves NEVER step inside the wheel and smoothly arc around the rim between acts,
+   * synchronized with all 10 mallet/wrench strikes in ELF_REPAIR_HIT_PROGRESS!
    */
   private updateElfRepair(
     dt: number,
@@ -3328,34 +3840,63 @@ export class ElfRescueSquad {
     crashZ: number,
     instant: boolean
   ): void {
-    const repairSpots: Array<[number, number]> = [
-      // Chef-Elf on inner-front side cranking forged wrench toward hub (3/4 profile to camera!)
-      [crashX - dir * 1.38, crashZ + 1.66],
-      // Inspecteur-Elf flanking inner-front with readable clipboard & magnifying glass
-      [crashX - dir * 2.54, crashZ + 2.12],
-      // Hulp-Elf right beside front rim swinging forged mallet cleanly in 3/4 silhouette
-      [crashX - dir * 0.28, crashZ + 1.72],
+    const rimR = WHEEL_CRASH_CLEAR_RADIUS + 0.04; // 3.46m strictly outside outer rim
+    const toArcPt = (deg: number, r = rimR): [number, number] => {
+      const a = THREE.MathUtils.degToRad(deg);
+      return [crashX - dir * Math.cos(a) * r, crashZ + Math.sin(a) * r];
+    };
+
+    // 3 act sector angles (deg on inner-front arc so side-front 3/4 camera reads ALL faces & tools!)
+    const actDegs: Array<[number, number, number]> = [
+      [12, 36, 62], // Act R1 (0.00..0.34): initial rim hammering & wrench loosening
+      [22, 48, 72], // Act R2 (0.34..0.68): elves arc sideways to next rim section & confer
+      [14, 40, 66], // Act R3 (0.68..1.00): final rapid tightening & quality sign-off!
     ];
 
-    // Exact mallet swing curve synchronized to choreographer hits at 0.16, 0.40, 0.64, 0.88
-    const hitTimes = [0.16, 0.4, 0.64, 0.88];
+    let sectorDegs: [number, number, number] = actDegs[0];
+    let isWalkingArc = false;
+    if (p < 0.28) {
+      sectorDegs = actDegs[0];
+    } else if (p < 0.36) {
+      const t = easeInOutQuad((p - 0.28) / 0.08);
+      sectorDegs = [
+        THREE.MathUtils.lerp(actDegs[0][0], actDegs[1][0], t),
+        THREE.MathUtils.lerp(actDegs[0][1], actDegs[1][1], t),
+        THREE.MathUtils.lerp(actDegs[0][2], actDegs[1][2], t),
+      ];
+      isWalkingArc = true;
+    } else if (p < 0.63) {
+      sectorDegs = actDegs[1];
+    } else if (p < 0.71) {
+      const t = easeInOutQuad((p - 0.63) / 0.08);
+      sectorDegs = [
+        THREE.MathUtils.lerp(actDegs[1][0], actDegs[2][0], t),
+        THREE.MathUtils.lerp(actDegs[1][1], actDegs[2][1], t),
+        THREE.MathUtils.lerp(actDegs[1][2], actDegs[2][2], t),
+      ];
+      isWalkingArc = true;
+    } else {
+      sectorDegs = actDegs[2];
+    }
+
+    // Exact mallet swing curve synchronized to all 10 hits in SpinChoreographer
     let hammerArmX = -1.1;
     let hammerElbowX = -0.55;
     let hammerBodyPitch = 0.1;
     let hammerHop = 0;
-    for (const ht of hitTimes) {
+    for (const ht of ELF_REPAIR_HIT_PROGRESS) {
       const dist = p - ht;
-      if (dist >= -0.14 && dist <= 0.1) {
+      if (dist >= -0.045 && dist <= 0.032) {
         if (dist < 0) {
-          const w = 1 + dist / 0.14;
+          const w = 1 + dist / 0.045;
           const wind = Math.sin(w * Math.PI * 0.85);
           hammerArmX = -1.1 - wind * 1.65;
           hammerElbowX = -0.55 - wind * 0.45;
           hammerBodyPitch = -0.12 * wind;
           hammerHop = wind * 0.08;
         } else {
-          const strike = clamp01(dist / 0.045);
-          const rebound = clamp01((dist - 0.045) / 0.055);
+          const strike = clamp01(dist / 0.015);
+          const rebound = clamp01((dist - 0.015) / 0.017);
           hammerArmX = THREE.MathUtils.lerp(-2.5, -0.35, strike) - rebound * 0.6;
           hammerElbowX = THREE.MathUtils.lerp(-0.9, -0.15, strike) - rebound * 0.3;
           hammerBodyPitch = THREE.MathUtils.lerp(0.0, 0.32, strike) - rebound * 0.16;
@@ -3364,33 +3905,57 @@ export class ElfRescueSquad {
       }
     }
 
+    const order: ElfRole[] = ['chef', 'inspector', 'helper'];
     for (let i = 0; i < this.elves.length; i++) {
       const elf = this.elves[i];
-      this.setPropsVisibility(elf, true);
+      this.setPropsVisibility(elf, true, false);
 
-      const x = repairSpots[i][0];
-      const z = repairSpots[i][1];
-      // Cheat stance slightly open toward camera side (+Z / +dir) while aiming tools cleanly at wheel
+      const degIdx = order.indexOf(elf.role);
+      const deg = sectorDegs[degIdx >= 0 ? degIdx : i];
+      const pt = toArcPt(deg, rimR + (elf.role === 'inspector' ? 0.14 : 0));
+      const x = pt[0];
+      const z = pt[1];
+      // Cheat stance open toward camera side while aiming tools cleanly at wheel rim
       const rotY =
         elf.role === 'inspector'
-          ? this.angleToward(x, z, crashX - dir * 0.4, crashZ + 1.35)
+          ? this.angleToward(x, z, crashX - dir * 2.2, crashZ + 3.4)
           : elf.role === 'helper'
-            ? this.angleToward(x, z, crashX + dir * 0.85, crashZ + 1.15)
-            : this.angleToward(x, z, crashX, crashZ + 0.72);
+            ? this.angleToward(x, z, crashX - dir * 1.1, crashZ + 2.6)
+            : this.angleToward(x, z, crashX - dir * 0.65, crashZ + 1.85);
       const floorY = getStageFloorY(x, z);
       let hop = 0;
       let bubble: BubbleKind = 'none';
       let mood: FacialMood = 'focused';
 
-      if (elf.role === 'chef') {
+      if (isWalkingArc) {
+        const stride = Math.sin(elapsed * 16 + i * 1.9);
+        hop = Math.abs(stride) * 0.1;
+        elf.bodyPivot.position.y = 0;
+        elf.bodyPivot.rotation.set(0.16, 0, Math.sin(elapsed * 8 + i) * 0.06);
+        elf.leftLegPivot.rotation.x = stride * 0.72;
+        elf.rightLegPivot.rotation.x = -stride * 0.72;
+        elf.leftKneePivot.rotation.x = Math.max(0, -stride) * 0.55;
+        elf.rightKneePivot.rotation.x = Math.max(0, stride) * 0.55;
+        elf.leftArmPivot.rotation.set(-0.6 - stride * 0.4, 0.1, 0.25);
+        elf.rightArmPivot.rotation.set(-0.6 + stride * 0.4, -0.1, -0.25);
+        elf.leftElbowPivot.rotation.x = -0.5;
+        elf.rightElbowPivot.rotation.x = -0.5;
+        elf.headPivot.rotation.set(0, 0, 0);
+        mood = 'focused';
+        bubble = 'none';
+      } else if (elf.role === 'chef') {
         const crank = Math.sin(elapsed * 15);
         elf.bodyPivot.position.y = 0;
-        elf.bodyPivot.rotation.set(0.22 + crank * 0.07, 0, crank * 0.1);
+        elf.bodyPivot.rotation.set(0.2 + crank * 0.07, 0, crank * 0.1);
         elf.rightArmPivot.rotation.set(-1.15 + crank * 0.58, -0.22, -0.22);
         elf.rightElbowPivot.rotation.x = -0.45 + crank * 0.18;
         elf.leftArmPivot.rotation.set(-0.98 - crank * 0.3, 0.22, 0.32);
         elf.leftElbowPivot.rotation.x = -0.58;
         elf.headPivot.rotation.set(-0.06, crank * 0.1, crank * 0.08);
+        elf.leftLegPivot.rotation.x = 0;
+        elf.rightLegPivot.rotation.x = 0;
+        elf.leftKneePivot.rotation.x = 0;
+        elf.rightKneePivot.rotation.x = 0;
         bubble = 'repair';
         mood = 'focused';
       } else if (elf.role === 'helper') {
@@ -3402,8 +3967,12 @@ export class ElfRescueSquad {
         elf.leftArmPivot.rotation.set(-0.62, 0, 0.45);
         elf.leftElbowPivot.rotation.x = -0.55;
         elf.headPivot.rotation.set(hammerBodyPitch * 0.35, 0, 0);
-        bubble = 'none';
-        mood = 'focused';
+        elf.leftLegPivot.rotation.x = 0;
+        elf.rightLegPivot.rotation.x = 0;
+        elf.leftKneePivot.rotation.x = 0;
+        elf.rightKneePivot.rotation.x = 0;
+        bubble = p > 0.9 ? 'check' : 'none';
+        mood = p > 0.9 ? 'happy' : 'focused';
       } else {
         const checkOsc = Math.sin(elapsed * 9);
         hop = Math.max(0, Math.sin(elapsed * 7.5)) * 0.045;
@@ -3414,16 +3983,16 @@ export class ElfRescueSquad {
         elf.rightArmPivot.rotation.set(-0.88 + checkOsc * 0.25, -0.22, -0.15);
         elf.rightElbowPivot.rotation.x = -0.55;
         elf.headPivot.rotation.set(Math.sin(elapsed * 10) * 0.16, 0.14, 0);
-        bubble = p > 0.55 ? 'repair' : 'none';
-        mood = 'talking';
+        elf.leftLegPivot.rotation.x = 0;
+        elf.rightLegPivot.rotation.x = 0;
+        elf.leftKneePivot.rotation.x = 0;
+        elf.rightKneePivot.rotation.x = 0;
+        bubble = p > 0.34 && p < 0.46 ? 'chatter' : p > 0.88 ? 'check' : 'repair';
+        mood = p > 0.88 ? 'happy' : 'talking';
       }
 
-      elf.leftLegPivot.rotation.x = 0;
-      elf.rightLegPivot.rotation.x = 0;
-      elf.leftKneePivot.rotation.x = 0;
-      elf.rightKneePivot.rotation.x = 0;
-
-      this.applyPose(elf, x, floorY + hop, z, rotY, instant, dt);
+      const safePt = clampOutsideCircle(x, z, crashX, crashZ, WHEEL_CRASH_CLEAR_RADIUS);
+      this.applyPose(elf, safePt[0], floorY + hop, safePt[1], rotY, instant, dt);
       this.updateFacialActing(elf, mood, dt, elapsed, i);
       this.updateHatSpring(elf, dt, elapsed, i);
       this.setElfBubble(elf, bubble, dt, elapsed, i, instant);
@@ -3431,38 +4000,44 @@ export class ElfRescueSquad {
   }
 
   /**
-   * Stage 4: Brace knees -> heave wheel upright -> synchronized waddle-march ->
-   * push locked onto stand (`KLIK!`) -> joyful victory leap!
+   * Stage 5: Brace knees behind tilted footprint -> heave wheel upright -> synchronized waddle-march
+   * back up the stage steps -> push locked onto stand (`KLIK!`) -> joyful victory leap!
    */
   private updateElfMount(
     dt: number,
     elapsed: number,
     p: number,
     dir: 1 | -1,
+    derail: DerailTransform,
     wheelHubWorldPos: THREE.Vector3,
     instant: boolean
   ): void {
-    const formationOffsetsX = [0.0, -1.04, 1.04];
-    const formationOffsetsZ = [0.54, 0.38, 0.38];
+    const formationOffsetsX = [0.0, -1.16, 1.16];
+    const formationOffsetsZ = [0.68, 0.56, 0.56];
 
     const cheerSpots: Array<[number, number]> = [
-      [0.0, 1.72],
-      [-1.78, 1.32],
-      [1.78, 1.32],
+      [-2.35, 1.85],
+      [-3.35, 1.35],
+      [2.95, 1.65],
     ];
 
     for (let i = 0; i < this.elves.length; i++) {
       const elf = this.elves[i];
       let mood: FacialMood = 'effort';
 
-      if (p < 0.22) {
-        this.setPropsVisibility(elf, false);
-        const t = p / 0.22;
+      if (p < 0.24) {
+        this.setPropsVisibility(elf, false, false);
+        const t = p / 0.24;
         const crouch = Math.sin(clamp01(t / 0.55) * Math.PI);
-        const lift = smoothstep(0.35, 1.0, t);
+        const lift = smoothstep(0.32, 1.0, t);
 
+        // Stay cleanly outside the wheel's live tilted footprint as it rises upright!
+        const tiltClearZ = Math.max(
+          formationOffsetsZ[i],
+          WHEEL_RADIUS * Math.sin(Math.abs(derail.tiltX)) * 0.88 + 0.36
+        );
         const x = wheelHubWorldPos.x + formationOffsetsX[i];
-        const z = wheelHubWorldPos.z + formationOffsetsZ[i];
+        const z = wheelHubWorldPos.z + tiltClearZ;
         const floorY = getStageFloorY(x, z);
         const rotY = Math.PI;
 
@@ -3482,14 +4057,14 @@ export class ElfRescueSquad {
         this.setElfBubble(elf, 'none', dt, elapsed, i);
         mood = 'effort';
       } else if (p < 0.84) {
-        this.setPropsVisibility(elf, false);
-        const marchP = (p - 0.22) / 0.62;
+        this.setPropsVisibility(elf, false, false);
+        const marchP = (p - 0.24) / 0.6;
         const x = wheelHubWorldPos.x + formationOffsetsX[i];
         const z = wheelHubWorldPos.z + formationOffsetsZ[i];
         const floorY = getStageFloorY(x, z);
 
         const travelAngle = Math.atan2(-dir * 0.85, -0.25);
-        const stepWave = Math.sin(marchP * Math.PI * 12 + i * 0.55);
+        const stepWave = Math.sin(marchP * Math.PI * 16 + i * 0.55);
         const waddleHop = Math.abs(stepWave) * 0.1;
 
         this.applyPose(elf, x, floorY + waddleHop, z, travelAngle, instant, dt);
@@ -3507,10 +4082,10 @@ export class ElfRescueSquad {
         this.setElfBubble(elf, 'none', dt, elapsed, i);
         mood = 'effort';
       } else if (p < 0.94) {
-        this.setPropsVisibility(elf, false);
+        this.setPropsVisibility(elf, false, false);
         const pushT = (p - 0.84) / 0.1;
         const x = wheelHubWorldPos.x + formationOffsetsX[i];
-        const z = wheelHubWorldPos.z + formationOffsetsZ[i] + 0.12;
+        const z = wheelHubWorldPos.z + formationOffsetsZ[i] + 0.08;
         const floorY = getStageFloorY(x, z);
 
         this.applyPose(elf, x, floorY, z, Math.PI, instant, dt);
@@ -3528,7 +4103,7 @@ export class ElfRescueSquad {
         this.setElfBubble(elf, 'none', dt, elapsed, i);
         mood = 'effort';
       } else {
-        this.setPropsVisibility(elf, true);
+        this.setPropsVisibility(elf, true, false);
         const cheerT = clamp01((p - 0.94) / 0.06);
         const x = THREE.MathUtils.lerp(
           wheelHubWorldPos.x + formationOffsetsX[i],
@@ -3565,8 +4140,8 @@ export class ElfRescueSquad {
   }
 
   /**
-   * Stage 5 (`respin_ready`): Proud cheerful wave flanking the repaired wheel
-   * for ~1.15s, then happily hop-scurry away behind the Christmas trees!
+   * Stage 6 (`respin_ready`): Proud cheerful wave flanking the repaired wheel
+   * for ~1.15s, then happily scurry WIDE AROUND the mounted wheel/stand behind the trees!
    */
   private updateRespinReadyExit(dt: number, elapsed: number): void {
     const wasHidden = !this.group.visible;
@@ -3575,7 +4150,7 @@ export class ElfRescueSquad {
     this.group.visible = true;
 
     const waveDuration = 1.15;
-    const totalDuration = 2.35;
+    const totalDuration = 2.55;
 
     if (this.respinExitTimer >= totalDuration) {
       this.group.visible = false;
@@ -3584,19 +4159,25 @@ export class ElfRescueSquad {
     }
 
     const waveSpots: Array<[number, number]> = [
-      [-1.72, 1.38],
-      [-2.48, 1.05],
-      [2.12, 1.28],
+      [-2.35, 1.85],
+      [-3.35, 1.35],
+      [2.95, 1.65],
+    ];
+    // Wide clearance waypoints past |x| >= 4.15m so elves NEVER clip the mounted wheel/stand!
+    const detourWaypoints: Array<[number, number]> = [
+      [-4.15, 0.4],
+      [-4.45, 0.2],
+      [4.15, 0.4],
     ];
     const exitSpots: Array<[number, number]> = [
-      [-5.45, -3.95],
-      [-5.95, -4.25],
-      [5.55, -4.05],
+      [-5.6, -4.1],
+      [-6.1, -4.3],
+      [5.6, -4.1],
     ];
 
     for (let i = 0; i < this.elves.length; i++) {
       const elf = this.elves[i];
-      this.setPropsVisibility(elf, true);
+      this.setPropsVisibility(elf, true, false);
 
       if (this.respinExitTimer < waveDuration) {
         const x = waveSpots[i][0];
@@ -3622,11 +4203,31 @@ export class ElfRescueSquad {
         const exitT = clamp01(
           (this.respinExitTimer - waveDuration) / (totalDuration - waveDuration)
         );
-        const ease = easeInOutQuad(exitT);
-        const x = THREE.MathUtils.lerp(waveSpots[i][0], exitSpots[i][0], ease);
-        const z = THREE.MathUtils.lerp(waveSpots[i][1], exitSpots[i][1], ease);
+        let x: number;
+        let z: number;
+        let rotY: number;
+        if (exitT < 0.42) {
+          const s = easeInOutQuad(exitT / 0.42);
+          x = THREE.MathUtils.lerp(waveSpots[i][0], detourWaypoints[i][0], s);
+          z = THREE.MathUtils.lerp(waveSpots[i][1], detourWaypoints[i][1], s);
+          rotY = this.angleToward(
+            waveSpots[i][0],
+            waveSpots[i][1],
+            detourWaypoints[i][0],
+            detourWaypoints[i][1]
+          );
+        } else {
+          const s = easeInOutQuad((exitT - 0.42) / 0.58);
+          x = THREE.MathUtils.lerp(detourWaypoints[i][0], exitSpots[i][0], s);
+          z = THREE.MathUtils.lerp(detourWaypoints[i][1], exitSpots[i][1], s);
+          rotY = this.angleToward(
+            detourWaypoints[i][0],
+            detourWaypoints[i][1],
+            exitSpots[i][0],
+            exitSpots[i][1]
+          );
+        }
         const floorY = getStageFloorY(x, z);
-        const rotY = this.angleToward(waveSpots[i][0], waveSpots[i][1], exitSpots[i][0], exitSpots[i][1]);
 
         const stride = Math.sin(elapsed * 18 + i * 2.0);
         const hop = Math.abs(stride) * 0.15;
@@ -3664,6 +4265,9 @@ export class ElfRescueSquad {
       elf.bubbleKind = 'none';
       elf.bubbleScale = 0;
       elf.bubbleSprite.visible = false;
+      if (elf.phoneProp) elf.phoneProp.visible = false;
+      if (elf.propRight) elf.propRight.visible = true;
+      if (elf.propLeft) elf.propLeft.visible = true;
       elf.hatTipVelZ = 0;
       elf.hatTipAngleZ = 0;
       elf.root.scale.setScalar(1);

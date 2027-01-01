@@ -335,17 +335,51 @@ class ChristmasWheelApp {
         this.audio.playElfChatter();
         this.overlay?.setDerailState('elf_inspect');
       },
+      onElfCallDial: () => {
+        this.derailStage = 'elf_call';
+        this.audio.playPhoneDial(2.2);
+        this.overlay?.setDerailState('elf_call');
+        this.overlay?.setDerailSubtitle(
+          'Nummer intikken... even bellen naar de Noordpool-servicedesk!'
+        );
+      },
+      onElfCallRing: () => {
+        this.audio.playIphoneRingtone(4.4);
+        this.overlay?.setDerailSubtitle(
+          'De telefoon gaat over... even wachten tot de helpdesk opneemt!'
+        );
+      },
+      onElfCallTalk: () => {
+        this.audio.playHelpdeskConversation(19.0);
+        this.overlay?.setDerailSubtitle(
+          'Uitgebreid overleg met de Noordpool-helpdesk aan de telefoon...'
+        );
+      },
+      onElfCallHangup: () => {
+        this.audio.playPhoneHangup();
+        this.overlay?.setDerailSubtitle(
+          'Aha! De helpdesk heeft de oplossing! Tijd om verder te repareren!'
+        );
+      },
       onElfLightbulb: () => {
         this.audio.playElfLightbulb();
       },
       onElfRepairStart: () => {
         this.derailStage = 'elf_repair';
+        this.audio.stopElfCallAudio();
         this.stage.setMood('recovering', 0.45);
         this.overlay?.setDerailState('elf_repair');
       },
+      onElfRepairChatter: () => {
+        this.audio.playElfChatter();
+      },
       onElfRepairHit: () => {
         this.audio.playElfRepairTap();
-        this.fx.emitRepairSparks(this.wheel.getHubWorldPosition());
+        const hub = this.wheel.getHubWorldPosition();
+        const dir = this.activeDerail?.rollDir ?? 1;
+        this.fx.emitRepairSparks(
+          new THREE.Vector3(hub.x - dir * 1.15, hub.y + 0.35, hub.z + 1.25)
+        );
         this.wheel.triggerRepairJolt();
       },
       onElfMountStart: () => {
@@ -717,6 +751,7 @@ class ChristmasWheelApp {
     this.audio.unlock();
     this.clearCelebrationTimer();
     this.audio.stopGetReadySong();
+    this.audio.stopElfCallAudio();
 
     this.isRespin = false;
     this.derailStage = 'none';
@@ -779,6 +814,7 @@ class ChristmasWheelApp {
     // Stop active choreography & audio immediately
     this.choreo.cancel(false);
     this.audio.stopGetReadySong();
+    this.audio.stopElfCallAudio();
     this.audio.updateSuspense(0, false, 0.016);
 
     // Clear 3D fireworks, confetti, gift box, elves, derail transform, and wheel highlight
@@ -871,6 +907,7 @@ class ChristmasWheelApp {
     this.audio.unlock();
     this.clearCelebrationTimer();
     this.audio.stopGetReadySong();
+    this.audio.stopElfCallAudio();
     this.audio.playGetReadySong(COUNTDOWN_DURATION_SEC);
 
     this.isRespin = isRespin;
@@ -986,6 +1023,7 @@ class ChristmasWheelApp {
 
     // Stop Get Ready song & suspense heartbeat immediately on victory
     this.audio.stopGetReadySong();
+    this.audio.stopElfCallAudio();
     this.audio.updateSuspense(0, false, 0.016);
 
     const activeResult = this.choreo.getActiveResult();
@@ -1171,6 +1209,7 @@ class ChristmasWheelApp {
     this.lastSpinUpdate = null;
 
     this.audio.stopGetReadySong();
+    this.audio.stopElfCallAudio();
     this.audio.updateSuspense(0, false, 0.016);
     this.fx.clear();
     this.giftBox.reset();
@@ -1443,6 +1482,7 @@ class ChristmasWheelApp {
   private jumpToDerailStage(stage: DerailStage, dir?: 1 | -1): XmasRadStateSnapshot {
     this.clearCelebrationTimer();
     this.audio.stopGetReadySong();
+    this.audio.stopElfCallAudio();
     this.audio.updateSuspense(0, false, 0.016);
 
     if (!this.choreo.getActiveResult() && this.participants.length >= 2) {

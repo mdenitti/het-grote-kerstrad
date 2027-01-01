@@ -23,6 +23,7 @@ export type DerailStage =
   | 'crashed'
   | 'elf_peek'
   | 'elf_inspect'
+  | 'elf_call'
   | 'elf_repair'
   | 'elf_mount'
   | 'respin_ready';

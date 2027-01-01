@@ -48,6 +48,10 @@ export class SoundEngine {
   private getReadyNodes: AudioScheduledSourceNode[] = [];
   private getReadySessionId = 0;
 
+  private elfCallBus: GainNode | null = null;
+  private elfCallNodes: AudioScheduledSourceNode[] = [];
+  private elfCallSessionId = 0;
+
   private muted = false;
   private volume = DEFAULT_MASTER_VOLUME;
   private disposed = false;
@@ -82,6 +86,9 @@ export class SoundEngine {
       if (muted && this.suspenseNodes) {
         this.suspenseNodes.masterGain.gain.cancelScheduledValues(now);
         this.suspenseNodes.masterGain.gain.setTargetAtTime(0.0001, now, 0.015);
+      }
+      if (muted) {
+        this.stopElfCallAudio();
       }
     } catch {
       // Safe no-op
@@ -2360,12 +2367,518 @@ export class SoundEngine {
     }
   }
 
+  public stopElfCallAudio(): void {
+    this.elfCallSessionId++;
+    const bus = this.elfCallBus;
+    const nodes = this.elfCallNodes;
+    this.elfCallBus = null;
+    this.elfCallNodes = [];
+
+    if (!this.ctx) {
+      return;
+    }
+
+    const now = this.ctx.currentTime;
+    const stopAt = now + 0.045;
+
+    if (bus) {
+      try {
+        bus.gain.cancelScheduledValues(now);
+        const currentGain = Math.max(0.0001, bus.gain.value);
+        bus.gain.setValueAtTime(currentGain, now);
+        bus.gain.linearRampToValueAtTime(0.0001, now + 0.04);
+      } catch {
+        // Safe no-op
+      }
+    }
+
+    for (const node of nodes) {
+      try {
+        node.stop(stopAt);
+      } catch {
+        // Already stopped or expired
+      }
+    }
+  }
+
+  private startElfCallSession(ctx: AudioContext, withReverb = false): {
+    sessionId: number;
+    bus: GainNode;
+    nodes: AudioScheduledSourceNode[];
+  } {
+    this.stopElfCallAudio();
+    const sessionId = ++this.elfCallSessionId;
+    const now = ctx.currentTime;
+    const bus = ctx.createGain();
+    bus.gain.setValueAtTime(0.0001, now);
+    bus.gain.linearRampToValueAtTime(1.0, now + 0.02);
+    bus.connect(this.sfxBus!);
+
+    if (withReverb && this.reverbSend) {
+      const revSend = ctx.createGain();
+      revSend.gain.setValueAtTime(0.28, now);
+      bus.connect(revSend);
+      revSend.connect(this.reverbSend);
+    }
+
+    const nodes: AudioScheduledSourceNode[] = [];
+    this.elfCallBus = bus;
+    this.elfCallNodes = nodes;
+    return { sessionId, bus, nodes };
+  }
+
+  private runWithActiveElfCallContext(
+    callback: (ctx: AudioContext, sessionId: number) => void
+  ): void {
+    if (this.disposed || this.muted) {
+      return;
+    }
+    const ctx = this.ensureContext();
+    if (!ctx || ctx.state === 'closed' || !this.sfxBus) {
+      return;
+    }
+    const pendingSession = this.elfCallSessionId + 1;
+    if (ctx.state === 'suspended') {
+      ctx
+        .resume()
+        .then(() => {
+          if (
+            this.elfCallSessionId + 1 !== pendingSession ||
+            this.disposed ||
+            this.muted ||
+            ctx.state !== 'running'
+          ) {
+            return;
+          }
+          callback(ctx, pendingSession);
+        })
+        .catch(() => {
+          // Safe no-op if browser blocks autoplay
+        });
+      return;
+    }
+    callback(ctx, pendingSession);
+  }
+
+  public playPhoneDial(durationSec = 2.2): void {
+    this.stopElfCallAudio();
+    this.runWithActiveElfCallContext((ctx) => {
+      try {
+        const { bus, nodes } = this.startElfCallSession(ctx, false);
+        const t0 = ctx.currentTime + 0.03;
+        const dur = clamp(durationSec, 1.0, 5.0);
+        const scale = dur / 2.2;
+
+        // North Pole helpdesk 7-digit DTMF keypad sequence (authentic ITU-T dual-tone pairs)
+        const dtmfDigits: Array<{ low: number; high: number; offset: number }> = [
+          { low: 697, high: 1209, offset: 0.06 }, // 1
+          { low: 697, high: 1336, offset: 0.29 }, // 2
+          { low: 770, high: 1336, offset: 0.52 }, // 5
+          { low: 852, high: 1336, offset: 0.78 }, // 8
+          { low: 941, high: 1336, offset: 1.02 }, // 0
+          { low: 852, high: 1477, offset: 1.26 }, // 9
+          { low: 770, high: 1209, offset: 1.5 }, // 4
+        ];
+
+        for (const digit of dtmfDigits) {
+          const start = t0 + digit.offset * scale;
+          const toneDur = 0.095 * scale;
+
+          const oscLow = ctx.createOscillator();
+          const oscHigh = ctx.createOscillator();
+          const gain = ctx.createGain();
+          oscLow.type = 'sine';
+          oscHigh.type = 'sine';
+          oscLow.frequency.setValueAtTime(digit.low, start);
+          oscHigh.frequency.setValueAtTime(digit.high, start);
+
+          gain.gain.setValueAtTime(0.0001, start);
+          gain.gain.linearRampToValueAtTime(0.115, start + 0.006);
+          gain.gain.setValueAtTime(0.11, start + toneDur - 0.012);
+          gain.gain.exponentialRampToValueAtTime(0.0001, start + toneDur);
+
+          oscLow.connect(gain);
+          oscHigh.connect(gain);
+          gain.connect(bus);
+          oscLow.start(start);
+          oscHigh.start(start);
+          oscLow.stop(start + toneDur + 0.015);
+          oscHigh.stop(start + toneDur + 0.015);
+          nodes.push(oscLow, oscHigh);
+
+          // Tiny tactile smartphone button tap click
+          if (this.whiteNoiseBuffer) {
+            const tap = ctx.createBufferSource();
+            tap.buffer = this.whiteNoiseBuffer;
+            const bp = ctx.createBiquadFilter();
+            bp.type = 'bandpass';
+            bp.frequency.setValueAtTime(3400, start);
+            bp.Q.setValueAtTime(3.0, start);
+            const tGain = ctx.createGain();
+            tGain.gain.setValueAtTime(0.06, start);
+            tGain.gain.exponentialRampToValueAtTime(0.0001, start + 0.012);
+            tap.connect(bp);
+            bp.connect(tGain);
+            tGain.connect(bus);
+            tap.start(start, Math.random() * 0.6, 0.018);
+            nodes.push(tap);
+          }
+        }
+
+        // Soft call-initiate chime chirp at end of dialing
+        const callStart = t0 + 1.82 * scale;
+        const callOsc = ctx.createOscillator();
+        const callGain = ctx.createGain();
+        callOsc.type = 'sine';
+        callOsc.frequency.setValueAtTime(880, callStart);
+        callOsc.frequency.exponentialRampToValueAtTime(1174.66, callStart + 0.14);
+        callGain.gain.setValueAtTime(0.0001, callStart);
+        callGain.gain.linearRampToValueAtTime(0.085, callStart + 0.012);
+        callGain.gain.exponentialRampToValueAtTime(0.0001, callStart + 0.24);
+        callOsc.connect(callGain);
+        callGain.connect(bus);
+        callOsc.start(callStart);
+        callOsc.stop(callStart + 0.28);
+        nodes.push(callOsc);
+      } catch {
+        // Safe no-op
+      }
+    });
+  }
+
+  public playIphoneRingtone(durationSec = 4.4): void {
+    this.stopElfCallAudio();
+    this.runWithActiveElfCallContext((ctx) => {
+      try {
+        const { bus, nodes } = this.startElfCallSession(ctx, true);
+        const t0 = ctx.currentTime + 0.04;
+        const dur = clamp(durationSec, 2.0, 8.0);
+        const scale = dur / 4.4;
+
+        // Bright, recognizable iPhone-style Marimba / Opening ringtone riff
+        // Two bouncy cycles with a short pause between rings, ending with pickup click
+        const riffNotes: Array<{ offset: number; freq: number; vel: number }> = [
+          // Cheerful syncopated marimba phrase in F/C major cadence
+          { offset: 0.0, freq: 523.25, vel: 0.2 }, // C5
+          { offset: 0.115, freq: 659.25, vel: 0.18 }, // E5
+          { offset: 0.23, freq: 783.99, vel: 0.21 }, // G5
+          { offset: 0.345, freq: 659.25, vel: 0.17 }, // E5
+          { offset: 0.46, freq: 1046.5, vel: 0.23 }, // C6
+          { offset: 0.61, freq: 987.77, vel: 0.18 }, // B5
+          { offset: 0.725, freq: 783.99, vel: 0.21 }, // G5
+          { offset: 0.88, freq: 880.0, vel: 0.2 }, // A5
+          { offset: 0.995, freq: 659.25, vel: 0.18 }, // E5
+          { offset: 1.11, freq: 587.33, vel: 0.2 }, // D5
+          { offset: 1.225, freq: 783.99, vel: 0.22 }, // G5
+          { offset: 1.38, freq: 1046.5, vel: 0.24 }, // C6
+        ];
+
+        const playMarimbaNote = (start: number, freq: number, vel: number): void => {
+          const noteDur = 0.26;
+          // Fundamental warm rosewood sine
+          const fund = ctx.createOscillator();
+          const fGain = ctx.createGain();
+          fund.type = 'sine';
+          fund.frequency.setValueAtTime(freq, start);
+          fGain.gain.setValueAtTime(0.0001, start);
+          fGain.gain.linearRampToValueAtTime(vel, start + 0.004);
+          fGain.gain.exponentialRampToValueAtTime(0.0001, start + noteDur);
+
+          // Woody triangle body
+          const body = ctx.createOscillator();
+          const bGain = ctx.createGain();
+          body.type = 'triangle';
+          body.frequency.setValueAtTime(freq, start);
+          bGain.gain.setValueAtTime(0.0001, start);
+          bGain.gain.linearRampToValueAtTime(vel * 0.38, start + 0.003);
+          bGain.gain.exponentialRampToValueAtTime(0.0001, start + noteDur * 0.55);
+
+          // Crisp 4th harmonic wooden bar attack (signature marimba timbre!)
+          const over = ctx.createOscillator();
+          const oGain = ctx.createGain();
+          over.type = 'sine';
+          over.frequency.setValueAtTime(freq * 4.0, start);
+          oGain.gain.setValueAtTime(0.0001, start);
+          oGain.gain.linearRampToValueAtTime(vel * 0.32, start + 0.002);
+          oGain.gain.exponentialRampToValueAtTime(0.0001, start + 0.045);
+
+          fund.connect(fGain);
+          body.connect(bGain);
+          over.connect(oGain);
+          fGain.connect(bus);
+          bGain.connect(bus);
+          oGain.connect(bus);
+
+          fund.start(start);
+          body.start(start);
+          over.start(start);
+          fund.stop(start + noteDur + 0.02);
+          body.stop(start + noteDur * 0.6 + 0.02);
+          over.stop(start + 0.055);
+          nodes.push(fund, body, over);
+
+          // Subtle mallet tap transient
+          if (this.whiteNoiseBuffer) {
+            const tap = ctx.createBufferSource();
+            tap.buffer = this.whiteNoiseBuffer;
+            const bp = ctx.createBiquadFilter();
+            bp.type = 'bandpass';
+            bp.frequency.setValueAtTime(2800, start);
+            bp.Q.setValueAtTime(3.2, start);
+            const tGain = ctx.createGain();
+            tGain.gain.setValueAtTime(vel * 0.25, start);
+            tGain.gain.exponentialRampToValueAtTime(0.0001, start + 0.012);
+            tap.connect(bp);
+            bp.connect(tGain);
+            tGain.connect(bus);
+            tap.start(start, Math.random() * 0.8, 0.018);
+            nodes.push(tap);
+          }
+        };
+
+        const cycleStarts = [0.05 * scale, 2.15 * scale];
+        for (const cStart of cycleStarts) {
+          for (const n of riffNotes) {
+            playMarimbaNote(t0 + cStart + n.offset * scale, n.freq, n.vel);
+          }
+        }
+
+        // Crisp phone pickup click at the end of the second ring
+        const pickupAt = t0 + 4.22 * scale;
+        const click = ctx.createOscillator();
+        const clickGain = ctx.createGain();
+        click.type = 'triangle';
+        click.frequency.setValueAtTime(1480, pickupAt);
+        click.frequency.exponentialRampToValueAtTime(420, pickupAt + 0.028);
+        clickGain.gain.setValueAtTime(0.0001, pickupAt);
+        clickGain.gain.linearRampToValueAtTime(0.18, pickupAt + 0.003);
+        clickGain.gain.exponentialRampToValueAtTime(0.0001, pickupAt + 0.036);
+        click.connect(clickGain);
+        clickGain.connect(bus);
+        click.start(pickupAt);
+        click.stop(pickupAt + 0.045);
+        nodes.push(click);
+      } catch {
+        // Safe no-op
+      }
+    });
+  }
+
+  public playHelpdeskConversation(durationSec = 19.2): void {
+    this.stopElfCallAudio();
+    this.runWithActiveElfCallContext((ctx) => {
+      try {
+        const { bus, nodes } = this.startElfCallSession(ctx, false);
+        const t0 = ctx.currentTime + 0.04;
+        const dur = clamp(durationSec, 8.0, 30.0);
+        const scale = dur / 19.2;
+
+        // Telephone speaker filter chain for Helpdesk-Elf (unmistakably tinny phone voice!)
+        const phoneHp = ctx.createBiquadFilter();
+        phoneHp.type = 'highpass';
+        phoneHp.frequency.setValueAtTime(420, t0);
+        const phoneLp = ctx.createBiquadFilter();
+        phoneLp.type = 'lowpass';
+        phoneLp.frequency.setValueAtTime(2650, t0);
+        const phonePeak = ctx.createBiquadFilter();
+        phonePeak.type = 'peaking';
+        phonePeak.frequency.setValueAtTime(1550, t0);
+        phonePeak.Q.setValueAtTime(1.4, t0);
+        phonePeak.gain.setValueAtTime(6.0, t0);
+        const phoneShaper = this.createSoftClipShaper(ctx);
+        const phoneOut = ctx.createGain();
+        phoneOut.gain.setValueAtTime(0.88, t0);
+
+        phoneHp.connect(phoneLp);
+        phoneLp.connect(phonePeak);
+        phonePeak.connect(phoneShaper);
+        phoneShaper.connect(phoneOut);
+        phoneOut.connect(bus);
+
+        type Speaker = 'helpdesk' | 'chef' | 'inspector' | 'helper';
+        interface ConvTurn {
+          start: number;
+          end: number;
+          speaker: Speaker;
+          style: 'question' | 'excited' | 'explain' | 'hmm' | 'laugh';
+        }
+
+        // 11 lively alternating turns spanning 0.0s -> 19.0s (~20s elf-brabbel consultation!)
+        const turns: ConvTurn[] = [
+          { start: 0.05, end: 1.55, speaker: 'helpdesk', style: 'question' }, // "Noordpool helpdesk, hallo?"
+          { start: 1.72, end: 3.65, speaker: 'chef', style: 'excited' }, // Panicked Chef explaining wheel fell off
+          { start: 3.85, end: 5.55, speaker: 'helpdesk', style: 'hmm' }, // "Wait whaaat? Let me check..."
+          { start: 5.75, end: 7.45, speaker: 'chef', style: 'explain' }, // Describing the broken axle & bolts
+          { start: 7.62, end: 8.65, speaker: 'inspector', style: 'question' }, // Inspector chimes in with checklist note
+          { start: 8.85, end: 11.45, speaker: 'helpdesk', style: 'explain' }, // Helpdesk reading technical elf manual
+          { start: 11.65, end: 12.6, speaker: 'helper', style: 'question' }, // Helper squeaks "Can I hit it with the mallet?"
+          { start: 12.78, end: 14.95, speaker: 'helpdesk', style: 'excited' }, // Helpdesk gives step-by-step fix!
+          { start: 15.15, end: 16.55, speaker: 'chef', style: 'question' }, // Chef repeats to double-check
+          { start: 16.72, end: 17.85, speaker: 'helpdesk', style: 'laugh' }, // Happy confirmation & chuckle
+          { start: 18.0, end: 19.0, speaker: 'chef', style: 'excited' }, // "Top, bedankt! Doei!"
+        ];
+
+        const baseVoice: Record<
+          Speaker,
+          { pitch: number; formant: number; pan: number; vol: number }
+        > = {
+          helpdesk: { pitch: 960, formant: 2150, pan: 0.16, vol: 0.13 },
+          chef: { pitch: 650, formant: 1520, pan: -0.22, vol: 0.135 },
+          inspector: { pitch: 820, formant: 1880, pan: -0.4, vol: 0.115 },
+          helper: { pitch: 760, formant: 1720, pan: 0.34, vol: 0.12 },
+        };
+
+        let seed = 4219;
+        const nextRand = (): number => {
+          seed = (seed * 1664525 + 1013904223) >>> 0;
+          return seed / 4294967296;
+        };
+
+        for (const turn of turns) {
+          const v = baseVoice[turn.speaker];
+          const isPhone = turn.speaker === 'helpdesk';
+          const turnStart = t0 + turn.start * scale;
+          const turnEnd = t0 + turn.end * scale;
+          let cursor = turnStart;
+          let sylIdx = 0;
+
+          while (cursor < turnEnd - 0.08 * scale) {
+            const remaining = turnEnd - cursor;
+            const sylDur = Math.min(remaining, (0.068 + nextRand() * 0.068) * scale);
+            const isLast = cursor + sylDur + 0.09 * scale >= turnEnd;
+
+            const jitter = 0.88 + nextRand() * 0.28;
+            let f1 = v.pitch * jitter;
+            let f2 = f1 * (0.9 + nextRand() * 0.28);
+
+            if (turn.style === 'question' && isLast) {
+              f2 = f1 * 1.48;
+            } else if (turn.style === 'excited') {
+              f1 *= 1.06;
+              f2 = f1 * (1.12 + nextRand() * 0.26);
+            } else if (turn.style === 'hmm') {
+              f1 *= 0.92;
+              f2 = f1 * (isLast ? 1.24 : 0.86);
+            } else if (turn.style === 'laugh') {
+              f1 = v.pitch * (1.15 - (sylIdx % 3) * 0.09);
+              f2 = f1 * 1.22;
+            }
+
+            const formantShift = 0.78 + nextRand() * 0.45;
+            const osc = ctx.createOscillator();
+            const over = ctx.createOscillator();
+            const overGain = ctx.createGain();
+            const bp = ctx.createBiquadFilter();
+            const gain = ctx.createGain();
+
+            osc.type = isPhone ? 'sawtooth' : 'triangle';
+            over.type = 'sine';
+            osc.frequency.setValueAtTime(f1, cursor);
+            osc.frequency.exponentialRampToValueAtTime(Math.max(180, f2), cursor + sylDur);
+            over.frequency.setValueAtTime(f1 * 2, cursor);
+            over.frequency.exponentialRampToValueAtTime(
+              Math.max(360, f2 * 2),
+              cursor + sylDur
+            );
+            overGain.gain.setValueAtTime(isPhone ? 0.14 : 0.22, cursor);
+
+            bp.type = 'bandpass';
+            bp.frequency.setValueAtTime(v.formant * formantShift, cursor);
+            bp.Q.setValueAtTime(isPhone ? 2.8 : 2.1, cursor);
+
+            gain.gain.setValueAtTime(0.0001, cursor);
+            gain.gain.linearRampToValueAtTime(v.vol, cursor + 0.012);
+            gain.gain.exponentialRampToValueAtTime(0.0001, cursor + sylDur);
+
+            osc.connect(bp);
+            over.connect(overGain);
+            overGain.connect(bp);
+            bp.connect(gain);
+
+            if (isPhone) {
+              gain.connect(phoneHp);
+            } else {
+              const panner = this.createSafePanner(ctx, v.pan);
+              if (panner) {
+                gain.connect(panner);
+                panner.connect(bus);
+              } else {
+                gain.connect(bus);
+              }
+            }
+
+            osc.start(cursor);
+            over.start(cursor);
+            osc.stop(cursor + sylDur + 0.018);
+            over.stop(cursor + sylDur + 0.018);
+            nodes.push(osc, over);
+
+            // Tiny breath / word gap between syllables
+            const gap = (nextRand() < 0.22 ? 0.065 : 0.022 + nextRand() * 0.028) * scale;
+            cursor += sylDur + gap;
+            sylIdx++;
+          }
+        }
+      } catch {
+        // Safe no-op
+      }
+    });
+  }
+
+  public playPhoneHangup(): void {
+    this.stopElfCallAudio();
+    const ctx = this.getActiveContext();
+    if (!ctx || !this.sfxBus) {
+      return;
+    }
+    try {
+      const now = ctx.currentTime + 0.01;
+      const beeps: Array<{ offset: number; freq: number }> = [
+        { offset: 0.0, freq: 620 },
+        { offset: 0.12, freq: 440 },
+      ];
+      for (const b of beeps) {
+        const start = now + b.offset;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(b.freq, start);
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.linearRampToValueAtTime(0.11, start + 0.008);
+        gain.gain.setValueAtTime(0.105, start + 0.075);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.095);
+        osc.connect(gain);
+        gain.connect(this.sfxBus);
+        osc.start(start);
+        osc.stop(start + 0.11);
+      }
+
+      // Tiny phone end-call click
+      const clickAt = now + 0.24;
+      const click = ctx.createOscillator();
+      const cGain = ctx.createGain();
+      click.type = 'triangle';
+      click.frequency.setValueAtTime(1100, clickAt);
+      click.frequency.exponentialRampToValueAtTime(340, clickAt + 0.022);
+      cGain.gain.setValueAtTime(0.0001, clickAt);
+      cGain.gain.linearRampToValueAtTime(0.14, clickAt + 0.003);
+      cGain.gain.exponentialRampToValueAtTime(0.0001, clickAt + 0.03);
+      click.connect(cGain);
+      cGain.connect(this.sfxBus);
+      click.start(clickAt);
+      click.stop(clickAt + 0.04);
+    } catch {
+      // Safe no-op
+    }
+  }
+
   public dispose(): void {
     if (this.disposed) {
       return;
     }
     this.disposed = true;
     this.stopGetReadySong();
+    this.stopElfCallAudio();
     this.teardownSuspenseNodes();
 
     if (this.ctx) {

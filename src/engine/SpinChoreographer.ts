@@ -27,34 +27,86 @@ const SETTLE_BEFORE_END_SEC = 0.22;
 const HOLD_STALL_BEFORE_END_SEC = 2.4;
 const HOLD_PEAK_BEFORE_END_SEC = 0.85;
 
-// Round 5 derailment & Elf Rescue Squad timing constants (seconds, ~16.45s total)
+// Derailment & Elf Rescue Squad timing constants (seconds, 53.80s total)
 const DERAIL_TRIGGER_PROGRESS = 0.725;
 const DERAIL_WOBBLE_END = 1.15;
-const DERAIL_CRASH_TIME = 3.05;
-const DERAIL_ELF_PEEK_START = 4.45;
-const DERAIL_ELF_INSPECT_START = 6.65;
-const DERAIL_ELF_REPAIR_START = 10.35;
-const DERAIL_ELF_MOUNT_START = 13.35;
-const DERAIL_TOTAL_DURATION = 16.45;
+const DERAIL_CRASH_TIME = 3.6;
+const DERAIL_ELF_PEEK_START = 5.0;
+const DERAIL_ELF_INSPECT_START = 7.4;
+const DERAIL_ELF_CALL_START = 12.6;
+const DERAIL_ELF_REPAIR_START = 39.6;
+const DERAIL_ELF_MOUNT_START = 49.6;
+const DERAIL_TOTAL_DURATION = 53.8;
 
-const ELF_REPAIR_HIT_PROGRESS = [0.16, 0.4, 0.64, 0.88] as const;
-const ELF_INSPECT_LIGHTBULB_PROGRESS = 0.84;
+// Helpdesk phone call sub-stage normalized progress milestones (within 27.0s call)
+export const ELF_CALL_DIAL_END = 2.4 / 27.0;
+export const ELF_CALL_RING_END = 7.0 / 27.0;
+export const ELF_CALL_TALK_END = 26.2 / 27.0;
+
+// Extended 10.0s repair stage: 10 mallet/wrench strikes + mid-repair elf chatter
+export const ELF_REPAIR_HIT_PROGRESS = [
+  0.08, 0.17, 0.27, 0.4, 0.49, 0.58, 0.67, 0.78, 0.86, 0.94,
+] as const;
+const ELF_REPAIR_MID_CHATTER_PROGRESS = 0.36;
 const ELF_MOUNT_LOCK_PROGRESS = 0.94;
 
-// Crash coordinates & bounce physics for runaway wheel falling off axle onto stage floor (y = 0)
-const DERAIL_CRASH_DIST_X = 4.25;
-const DERAIL_CRASH_OFFSET_Z = 1.95;
+// Crash coordinates & bounce physics for runaway wheel rolling far off raised stage steps into snow
+const DERAIL_CRASH_DIST_X = 8.4;
+const DERAIL_CRASH_OFFSET_Z = 4.1;
 const DERAIL_GRAVITY = 15.0;
-const DERAIL_FLOOR_OFFSET_Y = -(WHEEL_CENTER.y - WHEEL_RADIUS); // -0.80m
-const DERAIL_CRASH_OFFSET_Y = -1.75;
-const DERAIL_CRASH_TILT_X = 0.92;
-const DERAIL_CRASH_TILT_Y_MAG = 0.45;
-const DERAIL_POP_VY = 0.65;
-const DERAIL_BOUNCE1_TIME = 0.373; // relative to detach (1.15s)
-const DERAIL_BOUNCE1_VY = 2.37;
-const DERAIL_BOUNCE2_TIME = 0.689;
-const DERAIL_BOUNCE2_VY = 1.09;
-const DERAIL_BOUNCE_SETTLE_TIME = 0.834;
+const DERAIL_FLOOR_OFFSET_Y = -(WHEEL_CENTER.y - WHEEL_RADIUS); // -0.80m on main deck (y = 0)
+const DERAIL_CRASH_TILT_X = -1.36; // Negative X rotates +Z front face UP toward sky & camera!
+const DERAIL_CRASH_TILT_Y_MAG = 0.22;
+const DERAIL_POP_VY = 0.72;
+const DERAIL_BOUNCE1_TIME = 0.38; // relative to detach (1.15s)
+const DERAIL_BOUNCE1_VY = 2.95;
+const DERAIL_BOUNCE2_TIME = 0.78;
+const DERAIL_BOUNCE2_VY = 2.15;
+const DERAIL_BOUNCE3_TIME = 1.32;
+const DERAIL_BOUNCE3_VY = 1.25;
+const DERAIL_BOUNCE_SETTLE_TIME = 1.66;
+
+/**
+ * Matches StageEnvironment's stage steps and outer snow terrain height so the
+ * crashed wheel settles firmly INTO the snow with zero hovering gap.
+ */
+function getStageSnowFloorY(x: number, z: number): number {
+  const r = Math.hypot(x, z);
+  if (r <= 7.55) {
+    const step1 = smoothstep(5.25, 5.65, r);
+    const step2 = smoothstep(6.15, 6.55, r);
+    const step3 = smoothstep(7.25, 7.55, r);
+    return -(step1 * 0.265 + step2 * 0.24 + step3 * 0.205);
+  }
+  const outerMask = smoothstep(6.9, 11.8, r);
+  const drift =
+    Math.sin(x * 0.16 + 0.4) * Math.cos(z * 0.14 - 0.3) * 0.48 +
+    Math.sin(x * 0.08 - z * 0.09) * 0.52 +
+    Math.cos(r * 0.22) * 0.22;
+  const frontLow =
+    1.0 - smoothstep(2.0, 12.0, z) * (1.0 - smoothstep(6.0, 18.0, Math.abs(x))) * 0.72;
+  const backHills =
+    smoothstep(-12.0, -44.0, z) *
+    (2.6 + Math.sin(x * 0.075) * 1.9 + Math.cos(x * 0.042 + 1.1) * 2.2);
+  const sideHills =
+    smoothstep(18.0, 48.0, Math.abs(x)) * (1.6 + Math.sin(z * 0.085) * 1.1);
+  return (
+    -0.74 +
+    outerMask * (Math.max(-0.15, drift * 0.55 + 0.18) * frontLow + backHills + sideHills)
+  );
+}
+
+/**
+ * Computes wheel hub Y offset so the face-up tilted drum rests snugly in the snow.
+ */
+function getCrashOffsetY(dir: 1 | -1): number {
+  const cx = dir * DERAIL_CRASH_DIST_X;
+  const cz = DERAIL_CRASH_OFFSET_Z;
+  const floorY = getStageSnowFloorY(cx, cz);
+  // With tiltX = -1.36 rad, lowest rim point sits ~0.76m below hub center; nestle ~0.12m into snow
+  const hubWorldY = floorY + 0.64;
+  return hubWorldY - WHEEL_CENTER.y;
+}
 
 interface CountdownBeat {
   readonly timeSec: number;
@@ -93,8 +145,13 @@ export interface SpinChoreographerCallbacks {
   onDerailRecoverStart?: () => void;
   onElfPeek?: () => void;
   onElfInspect?: () => void;
+  onElfCallDial?: () => void;
+  onElfCallRing?: () => void;
+  onElfCallTalk?: () => void;
+  onElfCallHangup?: () => void;
   onElfLightbulb?: () => void;
   onElfRepairStart?: () => void;
+  onElfRepairChatter?: () => void;
   onElfRepairHit?: () => void;
   onElfMountStart?: () => void;
   onDerailLocked?: () => void;
@@ -183,11 +240,17 @@ export class SpinChoreographer {
   private derailDetachFired = false;
   private derailBounce1Fired = false;
   private derailBounce2Fired = false;
+  private derailBounce3Fired = false;
   private derailCrashFired = false;
   private elfPeekFired = false;
   private elfInspectFired = false;
+  private elfCallDialFired = false;
+  private elfCallRingFired = false;
+  private elfCallTalkFired = false;
+  private elfCallHangupFired = false;
   private elfLightbulbFired = false;
   private elfRepairStartFired = false;
+  private elfRepairChatterFired = false;
   private elfRepairHitsFired = 0;
   private elfMountStartFired = false;
   private derailLockedFired = false;
@@ -295,7 +358,7 @@ export class SpinChoreographer {
   private getCrashPos(dir: 1 | -1): { x: number; y: number; z: number } {
     return {
       x: WHEEL_CENTER.x + dir * DERAIL_CRASH_DIST_X,
-      y: WHEEL_CENTER.y + DERAIL_CRASH_OFFSET_Y,
+      y: WHEEL_CENTER.y + getCrashOffsetY(dir),
       z: WHEEL_CENTER.z + DERAIL_CRASH_OFFSET_Z,
     };
   }
@@ -309,11 +372,17 @@ export class SpinChoreographer {
     this.derailDetachFired = false;
     this.derailBounce1Fired = false;
     this.derailBounce2Fired = false;
+    this.derailBounce3Fired = false;
     this.derailCrashFired = false;
     this.elfPeekFired = false;
     this.elfInspectFired = false;
+    this.elfCallDialFired = false;
+    this.elfCallRingFired = false;
+    this.elfCallTalkFired = false;
+    this.elfCallHangupFired = false;
     this.elfLightbulbFired = false;
     this.elfRepairStartFired = false;
+    this.elfRepairChatterFired = false;
     this.elfRepairHitsFired = 0;
     this.elfMountStartFired = false;
     this.derailLockedFired = false;
@@ -994,7 +1063,7 @@ export class SpinChoreographer {
 
   /**
    * Computes physical 3D derailment transform and full multi-act Elf Rescue choreography
-   * across [0, 16.45s], ending cleanly in 'respin_ready' (waiting for Spacebar!).
+   * across [0, 53.80s], ending cleanly in 'respin_ready' (waiting for Spacebar!).
    */
   private evaluateDerailment(dt: number, emitEvents: boolean): SpinUpdate {
     const t = clamp(this.derailElapsed, 0, DERAIL_TOTAL_DURATION);
@@ -1003,8 +1072,9 @@ export class SpinChoreographer {
     const delta = TWO_PI / count;
     const crashX = dir * DERAIL_CRASH_DIST_X;
     const crashZ = DERAIL_CRASH_OFFSET_Z;
+    const crashOffsetY = getCrashOffsetY(dir);
     const crashTiltX = DERAIL_CRASH_TILT_X;
-    const crashTiltY = dir * DERAIL_CRASH_TILT_Y_MAG;
+    const crashTiltY = -dir * DERAIL_CRASH_TILT_Y_MAG;
     const crashPos = this.getCrashPos(dir);
 
     let offsetX = 0;
@@ -1058,20 +1128,20 @@ export class SpinChoreographer {
         }
       }
     } else if (t < DERAIL_CRASH_TIME) {
-      // Stage 2: Detached runaway roll across stage with 2 realistic floor bounces (1.15s -> 3.05s)
+      // Stage 2: Detached runaway roll far off the raised stage steps into the snow (1.15s -> 3.60s)
       stage = 'rolling';
       phase = 'derailing';
       isDetached = true;
       wobbleIntensity = 1.0;
 
       const rt = t - DERAIL_WOBBLE_END;
-      const rollDur = DERAIL_CRASH_TIME - DERAIL_WOBBLE_END; // 1.90s
+      const rollDur = DERAIL_CRASH_TIME - DERAIL_WOBBLE_END; // 2.45s
       const rn = clamp(rt / rollDur, 0, 1);
       stageProgress = rn;
 
-      // Smooth curved path sideways & forward (clear of HeroGiftBox at (0,0,3.6))
+      // Smooth curved path sideways & forward past stage steps into snow (clear of HeroGiftBox at (0,0,3.6))
       offsetX = crashX * (1 - Math.pow(1 - rn, 1.85));
-      offsetZ = 0.44 + (crashZ - 0.44) * (1 - Math.pow(1 - rn, 2.2));
+      offsetZ = 0.44 + (crashZ - 0.44) * (1 - Math.pow(1 - rn, 2.15));
 
       // Couple wheel spin rotation directly to horizontal roll distance (true non-slip rolling!)
       const deltaX = offsetX - this.derailPrevOffsetX;
@@ -1081,32 +1151,43 @@ export class SpinChoreographer {
       this.currentAngularVelocity = dt > 1e-5 ? rollDeltaAngle / dt : 0;
       this.lastPegFloor = Math.floor((Math.PI / 2 + this.currentSpinAngle) / delta);
 
-      // Piecewise gravity & 2 stage-floor bounces
+      // Step-aware floor height matching StageEnvironment decks -> Tier 2 -> Tier 3 -> snow
+      const radialDist = Math.hypot(offsetX, offsetZ);
+      const step1Drop = smoothstep(5.35, 5.65, radialDist);
+      const step2Drop = smoothstep(6.25, 6.55, radialDist);
+      const step3Drop = smoothstep(7.4, 7.75, radialDist);
+      const stageFloorY = -(step1Drop * 0.265 + step2Drop * 0.24 + step3Drop * 0.205);
+      const rollingFloorOffsetY = DERAIL_FLOOR_OFFSET_Y + stageFloorY;
+
+      // Piecewise gravity & 3 stage-step bounces dropping into outer snow
       if (rt < DERAIL_BOUNCE1_TIME) {
         offsetY = DERAIL_POP_VY * rt - 0.5 * DERAIL_GRAVITY * rt * rt;
       } else if (rt < DERAIL_BOUNCE2_TIME) {
         const bt = rt - DERAIL_BOUNCE1_TIME;
-        offsetY = DERAIL_FLOOR_OFFSET_Y + DERAIL_BOUNCE1_VY * bt - 0.5 * DERAIL_GRAVITY * bt * bt;
-      } else if (rt < DERAIL_BOUNCE_SETTLE_TIME) {
+        offsetY = rollingFloorOffsetY + DERAIL_BOUNCE1_VY * bt - 0.5 * DERAIL_GRAVITY * bt * bt;
+      } else if (rt < DERAIL_BOUNCE3_TIME) {
         const bt = rt - DERAIL_BOUNCE2_TIME;
-        offsetY = DERAIL_FLOOR_OFFSET_Y + DERAIL_BOUNCE2_VY * bt - 0.5 * DERAIL_GRAVITY * bt * bt;
+        offsetY = rollingFloorOffsetY + DERAIL_BOUNCE2_VY * bt - 0.5 * DERAIL_GRAVITY * bt * bt;
+      } else if (rt < DERAIL_BOUNCE_SETTLE_TIME) {
+        const bt = rt - DERAIL_BOUNCE3_TIME;
+        offsetY = rollingFloorOffsetY + DERAIL_BOUNCE3_VY * bt - 0.5 * DERAIL_GRAVITY * bt * bt;
       } else {
-        offsetY = DERAIL_FLOOR_OFFSET_Y;
+        offsetY = rollingFloorOffsetY;
       }
-      offsetY = Math.max(DERAIL_FLOOR_OFFSET_Y, offsetY);
+      offsetY = Math.max(rollingFloorOffsetY, offsetY);
 
-      // Rolling coin-wobble gradually escalating into dramatic sideways topple near crash
-      const toppleStart = 1.35;
+      // Rolling coin-wobble gradually escalating into dramatic near-flat topple in the snow
+      const toppleStart = 1.68;
       if (rt < toppleStart) {
         const wobblePhase = rt / toppleStart;
-        tiltX = 0.14 * Math.sin(rt * 11.5) * (0.4 + 0.6 * wobblePhase);
-        tiltY = dir * (0.24 + 0.14 * Math.sin(rt * 7.2));
+        tiltX = 0.16 * Math.sin(rt * 11.2) * (0.35 + 0.65 * wobblePhase);
+        tiltY = dir * (0.22 + 0.12 * Math.sin(rt * 7.0));
       } else {
         const ts = smoothstep(toppleStart, rollDur, rt);
-        const coinShake = Math.sin((rt - toppleStart) * 16) * 0.08 * (1 - ts);
-        tiltX = 0.1 * (1 - ts) + crashTiltX * ts + coinShake;
-        tiltY = dir * 0.28 * (1 - ts) + crashTiltY * ts;
-        offsetY = DERAIL_FLOOR_OFFSET_Y + (DERAIL_CRASH_OFFSET_Y - DERAIL_FLOOR_OFFSET_Y) * ts * ts;
+        const coinShake = Math.sin((rt - toppleStart) * 15) * 0.08 * (1 - ts);
+        tiltX = 0.12 * (1 - ts) + crashTiltX * ts + coinShake;
+        tiltY = dir * 0.24 * (1 - ts) + crashTiltY * ts;
+        offsetY = rollingFloorOffsetY + (crashOffsetY - rollingFloorOffsetY) * ts * ts;
       }
 
       if (emitEvents) {
@@ -1122,12 +1203,17 @@ export class SpinChoreographer {
         }
         if (!this.derailBounce2Fired && rt >= DERAIL_BOUNCE2_TIME) {
           this.derailBounce2Fired = true;
-          this.triggerCameraShake(0.24);
-          this.callbacks.onDerailBounce?.(0.55);
+          this.triggerCameraShake(0.32);
+          this.callbacks.onDerailBounce?.(0.75);
+        }
+        if (!this.derailBounce3Fired && rt >= DERAIL_BOUNCE3_TIME) {
+          this.derailBounce3Fired = true;
+          this.triggerCameraShake(0.22);
+          this.callbacks.onDerailBounce?.(0.48);
         }
       }
     } else if (t < DERAIL_ELF_PEEK_START) {
-      // Stage 3: Comedic dramatic pause after crash (3.05s -> 4.45s, 1.40s)
+      // Stage 3: Comedic dramatic pause after crash (3.60s -> 5.00s, 1.40s)
       stage = 'crashed';
       phase = 'derailing';
       isDetached = true;
@@ -1137,7 +1223,7 @@ export class SpinChoreographer {
       stageProgress = clamp(ct / (DERAIL_ELF_PEEK_START - DERAIL_CRASH_TIME), 0, 1);
       const clatter = Math.exp(-7.5 * ct) * Math.sin(ct * 20);
       offsetX = crashX;
-      offsetY = DERAIL_CRASH_OFFSET_Y + Math.abs(clatter) * 0.06;
+      offsetY = crashOffsetY + Math.abs(clatter) * 0.06;
       offsetZ = crashZ;
       tiltX = crashTiltX + clatter * 0.055;
       tiltY = crashTiltY + clatter * 0.04;
@@ -1149,7 +1235,7 @@ export class SpinChoreographer {
         this.callbacks.onDerailCrash?.();
       }
     } else if (t < DERAIL_ELF_INSPECT_START) {
-      // Stage 4: Elf Peek (4.45s -> 6.65s, 2.20s): 3 cute elves shyly peek out behind trees & stand
+      // Stage 4: Elf Peek (5.00s -> 7.40s, 2.40s): 3 cute elves shyly peek out behind trees & stand
       stage = 'elf_peek';
       phase = 'derailing';
       isDetached = true;
@@ -1161,7 +1247,7 @@ export class SpinChoreographer {
       );
 
       offsetX = crashX;
-      offsetY = DERAIL_CRASH_OFFSET_Y;
+      offsetY = crashOffsetY;
       offsetZ = crashZ;
       tiltX = crashTiltX;
       tiltY = crashTiltY;
@@ -1171,37 +1257,73 @@ export class SpinChoreographer {
         this.elfPeekFired = true;
         this.callbacks.onElfPeek?.();
       }
-    } else if (t < DERAIL_ELF_REPAIR_START) {
-      // Stage 5: Elf Inspect & Huddle Discussion (6.65s -> 10.35s, 3.70s)
+    } else if (t < DERAIL_ELF_CALL_START) {
+      // Stage 5: Elf Inspect & Huddle Discussion (7.40s -> 12.60s, 5.20s)
       stage = 'elf_inspect';
       phase = 'derailing';
       isDetached = true;
       wobbleIntensity = 0.08;
       stageProgress = clamp(
-        (t - DERAIL_ELF_INSPECT_START) / (DERAIL_ELF_REPAIR_START - DERAIL_ELF_INSPECT_START),
+        (t - DERAIL_ELF_INSPECT_START) / (DERAIL_ELF_CALL_START - DERAIL_ELF_INSPECT_START),
         0,
         1
       );
 
       offsetX = crashX;
-      offsetY = DERAIL_CRASH_OFFSET_Y;
+      offsetY = crashOffsetY;
+      offsetZ = crashZ;
+      tiltX = crashTiltX;
+      tiltY = crashTiltY;
+      this.currentAngularVelocity = 0;
+
+      if (emitEvents && !this.elfInspectFired) {
+        this.elfInspectFired = true;
+        this.callbacks.onElfInspect?.();
+      }
+    } else if (t < DERAIL_ELF_REPAIR_START) {
+      // Stage 6: Helpdesk Phone Call (12.60s -> 39.60s, 27.00s):
+      // dial (2.4s) -> iPhone marimba ring (4.6s) -> ~19.2s elf-brabbel call -> hangup & lightbulb!
+      stage = 'elf_call';
+      phase = 'derailing';
+      isDetached = true;
+      wobbleIntensity = 0.06;
+      stageProgress = clamp(
+        (t - DERAIL_ELF_CALL_START) / (DERAIL_ELF_REPAIR_START - DERAIL_ELF_CALL_START),
+        0,
+        1
+      );
+
+      offsetX = crashX;
+      offsetY = crashOffsetY;
       offsetZ = crashZ;
       tiltX = crashTiltX;
       tiltY = crashTiltY;
       this.currentAngularVelocity = 0;
 
       if (emitEvents) {
-        if (!this.elfInspectFired) {
-          this.elfInspectFired = true;
-          this.callbacks.onElfInspect?.();
+        if (!this.elfCallDialFired) {
+          this.elfCallDialFired = true;
+          this.callbacks.onElfCallDial?.();
         }
-        if (!this.elfLightbulbFired && stageProgress >= ELF_INSPECT_LIGHTBULB_PROGRESS) {
+        if (!this.elfCallRingFired && stageProgress >= ELF_CALL_DIAL_END) {
+          this.elfCallRingFired = true;
+          this.callbacks.onElfCallRing?.();
+        }
+        if (!this.elfCallTalkFired && stageProgress >= ELF_CALL_RING_END) {
+          this.elfCallTalkFired = true;
+          this.callbacks.onElfCallTalk?.();
+        }
+        if (!this.elfCallHangupFired && stageProgress >= ELF_CALL_TALK_END) {
+          this.elfCallHangupFired = true;
+          this.callbacks.onElfCallHangup?.();
+        }
+        if (!this.elfLightbulbFired && stageProgress >= ELF_CALL_TALK_END) {
           this.elfLightbulbFired = true;
           this.callbacks.onElfLightbulb?.();
         }
       }
     } else if (t < DERAIL_ELF_MOUNT_START) {
-      // Stage 6: Elf Repair Workshop (10.35s -> 13.35s, 3.00s): 4 mallet whacks + wrench cranking!
+      // Stage 7: Extended 3-Act Elf Repair Workshop (39.60s -> 49.60s, 10.00s): 10 strikes!
       stage = 'elf_repair';
       phase = 'recovering';
       isDetached = true;
@@ -1219,7 +1341,7 @@ export class SpinChoreographer {
       }
 
       offsetX = crashX + jolt * 0.04;
-      offsetY = DERAIL_CRASH_OFFSET_Y + Math.abs(jolt) * 0.09;
+      offsetY = crashOffsetY + Math.abs(jolt) * 0.09;
       offsetZ = crashZ;
       tiltX = crashTiltX + jolt * 0.075;
       tiltY = crashTiltY + jolt * 0.045;
@@ -1231,6 +1353,10 @@ export class SpinChoreographer {
           this.callbacks.onDerailRecoverStart?.();
           this.callbacks.onElfRepairStart?.();
         }
+        if (!this.elfRepairChatterFired && stageProgress >= ELF_REPAIR_MID_CHATTER_PROGRESS) {
+          this.elfRepairChatterFired = true;
+          this.callbacks.onElfRepairChatter?.();
+        }
         while (
           this.elfRepairHitsFired < ELF_REPAIR_HIT_PROGRESS.length &&
           stageProgress >= ELF_REPAIR_HIT_PROGRESS[this.elfRepairHitsFired]
@@ -1241,7 +1367,7 @@ export class SpinChoreographer {
         }
       }
     } else if (t < DERAIL_TOTAL_DURATION) {
-      // Stage 7: Elf Mount (13.35s -> 16.45s, 3.10s): elves heave wheel upright, carry back, & lock onto axle!
+      // Stage 8: Elf Mount (49.60s -> 53.80s, 4.20s): heave upright, carry back from snow, & lock onto axle!
       stage = 'elf_mount';
       phase = 'recovering';
       const mountDur = DERAIL_TOTAL_DURATION - DERAIL_ELF_MOUNT_START;
@@ -1253,26 +1379,26 @@ export class SpinChoreographer {
         this.callbacks.onElfMountStart?.();
       }
 
-      if (stageProgress < 0.22) {
-        // Sub-phase A (0.00 -> 0.22): Heave fallen wheel upright with effort bounce
-        const a = smoothstep(0, 0.22, stageProgress);
-        const effortHop = Math.sin(Math.PI * a) * 0.18;
+      if (stageProgress < 0.24) {
+        // Sub-phase A (0.00 -> 0.24): Heave fallen wheel upright from outer snow with effort bounce
+        const a = smoothstep(0, 0.24, stageProgress);
+        const effortHop = Math.sin(Math.PI * a) * 0.22;
         offsetX = crashX;
-        offsetY = DERAIL_CRASH_OFFSET_Y + (-0.45 - DERAIL_CRASH_OFFSET_Y) * a + effortHop;
+        offsetY = crashOffsetY + (-0.65 - crashOffsetY) * a + effortHop;
         offsetZ = crashZ;
         tiltX = crashTiltX * (1 - a);
         tiltY = crashTiltY * (1 - a);
         isDetached = true;
       } else if (stageProgress < 0.84) {
-        // Sub-phase B (0.22 -> 0.84): Carry upright wheel together back across stage with walking bob
-        const b = clamp((stageProgress - 0.22) / 0.62, 0, 1);
+        // Sub-phase B (0.24 -> 0.84): Carry upright wheel together back up the steps with walking bob
+        const b = clamp((stageProgress - 0.24) / 0.6, 0, 1);
         const eb = smoothstep(0, 1, b);
-        const walkBob = Math.abs(Math.sin(b * Math.PI * 6)) * 0.14 * (1 - 0.35 * eb);
+        const walkBob = Math.abs(Math.sin(b * Math.PI * 8)) * 0.14 * (1 - 0.35 * eb);
         offsetX = crashX * (1 - eb);
         offsetZ = crashZ + (0.25 - crashZ) * eb;
-        offsetY = -0.45 * (1 - eb) + walkBob;
-        tiltX = Math.sin(b * Math.PI * 6) * 0.035 * (1 - eb);
-        tiltY = Math.cos(b * Math.PI * 6) * 0.04 * (1 - eb);
+        offsetY = -0.65 * (1 - eb) + walkBob;
+        tiltX = Math.sin(b * Math.PI * 8) * 0.035 * (1 - eb);
+        tiltY = Math.cos(b * Math.PI * 8) * 0.04 * (1 - eb);
         isDetached = true;
       } else if (stageProgress < ELF_MOUNT_LOCK_PROGRESS) {
         // Sub-phase C (0.84 -> 0.94): Final heave-push straight onto the stand axle
@@ -1302,7 +1428,7 @@ export class SpinChoreographer {
       this.currentAngularVelocity = 0;
       this.lastPegFloor = Math.floor((Math.PI / 2 + this.currentSpinAngle) / delta);
     } else {
-      // Stage 8 (t >= 16.45s): Pause cleanly in 'respin_ready' waiting for Spacebar!
+      // Stage 9 (t >= 53.80s): Pause cleanly in 'respin_ready' waiting for Spacebar!
       stage = 'respin_ready';
       phase = 'respin_ready';
       stageProgress = 1;
@@ -1531,11 +1657,17 @@ export class SpinChoreographer {
       this.derailDetachFired = false;
       this.derailBounce1Fired = false;
       this.derailBounce2Fired = false;
+      this.derailBounce3Fired = false;
       this.derailCrashFired = false;
       this.elfPeekFired = false;
       this.elfInspectFired = false;
+      this.elfCallDialFired = false;
+      this.elfCallRingFired = false;
+      this.elfCallTalkFired = false;
+      this.elfCallHangupFired = false;
       this.elfLightbulbFired = false;
       this.elfRepairStartFired = false;
+      this.elfRepairChatterFired = false;
       this.elfRepairHitsFired = 0;
       this.elfMountStartFired = false;
       this.derailLockedFired = false;
@@ -1601,7 +1733,7 @@ export class SpinChoreographer {
 
   /**
    * Debug/testing hook: jumps immediately to any derailment or elf-rescue stage
-   * ('wobble' | 'rolling' | 'crashed' | 'elf_peek' | 'elf_inspect' | 'elf_repair' | 'elf_mount' | 'respin_ready').
+   * ('wobble' | 'rolling' | 'crashed' | 'elf_peek' | 'elf_inspect' | 'elf_call' | 'elf_repair' | 'elf_mount' | 'respin_ready').
    */
   jumpToDerailStage(stage: DerailStage, dir?: 1 | -1): SpinUpdate | null {
     if (!this.activeResult) {
@@ -1627,12 +1759,13 @@ export class SpinChoreographer {
 
     const stageTimeMap: Record<Exclude<DerailStage, 'none'>, number> = {
       wobble: 0.72,
-      rolling: 1.95,
-      crashed: 3.6,
-      elf_peek: 5.65,
-      elf_inspect: 9.45,
-      elf_repair: 11.55,
-      elf_mount: 14.95,
+      rolling: 2.15,
+      crashed: 4.25,
+      elf_peek: 6.2,
+      elf_inspect: 10.6,
+      elf_call: 21.5,
+      elf_repair: 43.2,
+      elf_mount: 51.6,
       respin_ready: DERAIL_TOTAL_DURATION,
     };
 
@@ -1642,23 +1775,31 @@ export class SpinChoreographer {
     this.derailDetachFired = t >= DERAIL_WOBBLE_END;
     this.derailBounce1Fired = t >= DERAIL_WOBBLE_END + DERAIL_BOUNCE1_TIME;
     this.derailBounce2Fired = t >= DERAIL_WOBBLE_END + DERAIL_BOUNCE2_TIME;
+    this.derailBounce3Fired = t >= DERAIL_WOBBLE_END + DERAIL_BOUNCE3_TIME;
     this.derailCrashFired = t >= DERAIL_CRASH_TIME;
     this.elfPeekFired = t >= DERAIL_ELF_PEEK_START;
     this.elfInspectFired = t >= DERAIL_ELF_INSPECT_START;
-    const inspectP = clamp(
-      (t - DERAIL_ELF_INSPECT_START) / (DERAIL_ELF_REPAIR_START - DERAIL_ELF_INSPECT_START),
+    const callP = clamp(
+      (t - DERAIL_ELF_CALL_START) / (DERAIL_ELF_REPAIR_START - DERAIL_ELF_CALL_START),
       0,
       1
     );
+    this.elfCallDialFired = t >= DERAIL_ELF_CALL_START;
+    this.elfCallRingFired = t >= DERAIL_ELF_CALL_START && callP >= ELF_CALL_DIAL_END;
+    this.elfCallTalkFired = t >= DERAIL_ELF_CALL_START && callP >= ELF_CALL_RING_END;
+    this.elfCallHangupFired = t >= DERAIL_ELF_CALL_START && callP >= ELF_CALL_TALK_END;
     this.elfLightbulbFired =
       t >= DERAIL_ELF_REPAIR_START ||
-      (t >= DERAIL_ELF_INSPECT_START && inspectP >= ELF_INSPECT_LIGHTBULB_PROGRESS);
+      (t >= DERAIL_ELF_CALL_START && callP >= ELF_CALL_TALK_END);
     this.elfRepairStartFired = t >= DERAIL_ELF_REPAIR_START;
     const repairP = clamp(
       (t - DERAIL_ELF_REPAIR_START) / (DERAIL_ELF_MOUNT_START - DERAIL_ELF_REPAIR_START),
       0,
       1
     );
+    this.elfRepairChatterFired =
+      t >= DERAIL_ELF_MOUNT_START ||
+      (t >= DERAIL_ELF_REPAIR_START && repairP >= ELF_REPAIR_MID_CHATTER_PROGRESS);
     this.elfRepairHitsFired =
       t >= DERAIL_ELF_MOUNT_START
         ? ELF_REPAIR_HIT_PROGRESS.length
@@ -1867,38 +2008,48 @@ export class SpinChoreographer {
           fov = 48;
           responsiveness = 5.2;
         } else if (derail.stage === 'elf_peek') {
-          // Wide comedic framing showing empty stand, Christmas trees where elves peek, AND crashed wheel!
+          // Wide comedic framing showing empty stand, Christmas trees where elves peek, AND far crashed wheel!
           pos.set(
-            dir * 1.45 + 0.16 * Math.sin(elapsed * 0.6),
-            3.45,
-            11.8
+            dir * 2.55 + 0.16 * Math.sin(elapsed * 0.55),
+            3.65,
+            13.8
           );
-          lookAt.set(dir * 1.65, 1.95, 0.15);
-          fov = 52;
+          lookAt.set(dir * 3.25, 1.55, 0.85);
+          fov = 53;
           responsiveness = 3.6;
         } else if (derail.stage === 'elf_inspect') {
-          // Flattering 3/4 hero low-angle shot showcasing expressive elf faces, huddle & speech bubbles above bottom UI
+          // Flattering 3/4 hero shot showcasing expressive elf faces, eyes, huddle & face-up fallen wheel
           pos.set(
-            dir * 5.8 + 0.18 * Math.sin(elapsed * 0.7),
-            1.95,
-            6.5
+            dir * 2.5 + 0.16 * Math.sin(elapsed * 0.65),
+            2.15,
+            12.2
           );
-          lookAt.set(dir * 3.15, 0.72, 2.95);
-          fov = 46;
+          lookAt.set(dir * 6.05, 0.05, 5.15);
+          fov = 45;
+          responsiveness = 3.6;
+        } else if (derail.stage === 'elf_call') {
+          // Close 3/4 Pixar hero shot showcasing elves' eyes, glowing ElfPhone & face-up fallen wheel behind them
+          pos.set(
+            dir * 3.15 + 0.12 * Math.sin(elapsed * 0.45),
+            1.45,
+            10.55
+          );
+          lookAt.set(dir * 5.2, -0.05, 6.25);
+          fov = 42;
           responsiveness = 3.6;
         } else {
-          // Panic tracking camera for 'rolling' & 'crashed': frames BOTH empty stand AND runaway wheel!
+          // Panic tracking camera for 'rolling' & 'crashed': frames BOTH empty stand AND runaway wheel in outer snow!
           const wx = derail.offsetX;
-          const wy = Math.max(1.2, WHEEL_CENTER.y + derail.offsetY);
+          const wy = Math.max(0.25, WHEEL_CENTER.y + derail.offsetY);
           const wz = derail.offsetZ;
           pos.set(
-            wx * 0.42 + 0.18 * Math.sin(elapsed * 4.2),
-            3.85 + 0.12 * Math.cos(elapsed * 3.1),
-            11.45
+            wx * 0.42 + 0.16 * Math.sin(elapsed * 3.8),
+            4.65,
+            14.8
           );
           lookAt.set(
             wx * 0.58,
-            wy * 0.62 + 0.9,
+            wy * 0.45 + 0.65,
             wz * 0.55
           );
           fov = 52;
@@ -1911,31 +2062,31 @@ export class SpinChoreographer {
         const derail = spinUpdate?.derail ?? this.currentDerail;
         const dir = derail?.rollDir ?? this.derailDir;
         if (derail?.stage === 'elf_repair') {
-          // 3/4 low-angle hero workshop dolly framing all 3 elves' faces, goggles, clipboard, wrench & mallet above UI
+          // Side-front 3/4 workshop dolly framing BOTH the elves' faces AND the face-up fallen wheel above bottom UI
           pos.set(
-            dir * 6.8 + 0.16 * Math.sin(elapsed * 0.9),
-            1.95,
-            6.0
+            dir * 2.35 + 0.18 * Math.sin(elapsed * 0.55),
+            2.35,
+            10.85
           );
-          lookAt.set(dir * 3.35, 0.72, 2.85);
+          lookAt.set(dir * 7.25, 0.05, 5.05);
           fov = 46;
           responsiveness = 4.0;
         } else {
-          // Dynamic tracking shot following the 3 elves carrying the wheel all the way back onto the stand!
+          // Dynamic tracking shot following the 3 elves carrying the wheel all the way back from outer snow!
           const wx = derail?.offsetX ?? 0;
           const wz = derail?.offsetZ ?? 0;
-          const carryT = smoothstep(0.22, ELF_MOUNT_LOCK_PROGRESS, derail?.stageProgress ?? 0);
+          const carryT = smoothstep(0.24, ELF_MOUNT_LOCK_PROGRESS, derail?.stageProgress ?? 0);
           pos.set(
-            wx * 0.45,
-            3.15 + 0.45 * carryT,
-            9.2 + 1.2 * carryT
+            wx * 0.48,
+            3.1 + 0.55 * carryT,
+            12.2 - 1.8 * carryT
           );
           lookAt.set(
             wx * 0.72,
-            2.25 + 1.05 * carryT,
-            wz * 0.6
+            1.75 + 1.55 * carryT,
+            wz * 0.65
           );
-          fov = 48;
+          fov = 49;
           responsiveness = 4.2;
         }
         break;
